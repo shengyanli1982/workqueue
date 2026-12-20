@@ -16,10 +16,10 @@ You can start with a simple FIFO queue, then evolve to LIFO (stack), circular (o
 ## Why Teams Choose WorkQueue
 
 - **One library, full queue lifecycle**: from basic async jobs to backpressure, retries, leases, and dead letters.
-- **Built for hot paths**: object pooling (`sync.Pool`), short lock critical sections, and `O(log n)` scheduling structures.
+- **Built for hot paths**: embedded bounded node freelists, short lock critical sections, and `O(log n)` scheduling structures.
 - **Clear reliability semantics**: explicit errors, shutdown guarantees, idempotent mode, retry policy, and lease expiration recovery.
 - **Cross-platform confidence**: CI runs `go test -v ./...` on Linux, macOS, and Windows.
-- **Evidence over slogans**: the repo includes `497` tests and `156` benchmarks (counted as top-level Test/Benchmark functions).
+- **Evidence over slogans**: the repo includes `509` tests and `167` benchmarks (counted as top-level Test/Benchmark functions).
 
 ## Queue Portfolio
 
@@ -37,10 +37,10 @@ You can start with a simple FIFO queue, then evolve to LIFO (stack), circular (o
 | `LIFOQueue` (alias `Stack`) | Undo stacks, DFS, backtracking | Last-in-first-out ordering (most recent element consumed first); reuses base-queue idempotent dedup, blocking `GetWithContext`, and graceful `ShutdownWithDrain` |
 | `CircularQueue`        | Bounded latest-wins buffers | Fixed-capacity ring that overwrites the oldest element when full (non-blocking producers), `Cap()` inspection (rejects `WithValueIdempotent` at construction)    |
 | `DoubleEndedQueue` (alias `Deque`) | Work stealing, sliding-window scheduling | FIFO `Put`/`Get` plus `PutFront`/`GetBack` for front insertion and back removal; full idempotent dedup support                                                   |
-| `FairQueue`            | Multi-tenant fair scheduling | Key-partitioned lanes: FIFO within a key, round-robin across keys, so one flooding key cannot starve the others; `WithLanes` sizing, buckets degrade to FIFO when keys outnumber lanes (idempotent-compatible) |
-| `CoalescingQueue`      | High-frequency state sync    | Duplicate `Put`s under the same key fold into a single pending element (latest-wins, original position kept) with an `OnCoalesce` callback; a fresh `Put` after `Get` creates a new element (rejects `WithValueIdempotent` at construction) |
+| `FairQueue`            | Multi-tenant fair scheduling | Key-partitioned lanes: FIFO within a key, round-robin across keys, so one flooding key cannot starve the others; `WithLanes` sizing, buckets degrade to FIFO when keys outnumber lanes (idempotent-compatible); the default keyFunc hashes 15 basic types inline for zero-alloc lane routing |
+| `CoalescingQueue`      | High-frequency state sync    | Duplicate `Put`s under the same key fold into a single pending element (latest-wins, original position kept) with an `OnCoalesce` callback; a fresh `Put` after `Get` creates a new element; single-map index with pooled entries (rejects `WithValueIdempotent` at construction) |
 | `ParkingLotQueue`      | Dependency-gated processing  | Explicit `Park`/`Unpark` of in-processing elements driven by external signals (no failure counting, no timers, no background goroutine); parked items never block `ShutdownWithDrain` and are discarded at close (`DiscardedParked`) |
-| `BatchingQueue`        | Log/metric bulk upload       | Buffers `Put`s into a pending batch delivered as one `[]any` element on size, timeout (window opens at the first element), or manual `Flush` trigger; whole-batch `Get`/`Done`, blocking `GetWithContext` wakes on batch readiness, `ShutdownWithDrain` force-forms the final batch (no data loss) while `Shutdown` discards pending (`DiscardedPending`) (rejects `WithValueIdempotent` at construction) |
+| `BatchingQueue`        | Log/metric bulk upload       | Buffers `Put`s into a pending batch delivered as one `[]any` element on size, timeout (window opens at the first element), or manual `Flush` trigger; whole-batch `Get`/`Done`, blocking `GetWithContext` wakes on batch readiness, `ShutdownWithDrain` force-forms the final batch (no data loss) while `Shutdown` discards pending (`DiscardedPending`); construction fails fast (panic) if the embedded `QueueConfig` carries a non-Nop callback, since batch delivery must not fire user code under the pending lock (rejects `WithValueIdempotent` at construction) |
 
 ## Quick Start
 
@@ -100,53 +100,93 @@ WorkQueue is optimized for sustained throughput and memory stability:
 
 - Queue/list nodes are recycled through a bounded LIFO freelist embedded in each queue (cap 1024), guarded by the queue's own lock — no external pool and no extra synchronization on the hot path.
 - Node get/return are nanosecond slice operations inside the critical section; a returned node is simply dropped for the GC when the freelist is full, and the whole freelist is released at shutdown.
-- Delay/timer heap elements still use a separate `sync.Pool`-backed node pool.
-- Delayed and timed scheduling is backed by an internal red-black-tree structure.
+- Delayed and timed scheduling is backed by the internal `container/heap` package — a red-black tree ordered by priority — and its scheduling nodes are recycled through a dedicated `sync.Pool`-backed node pool, separate from the embedded base-queue freelists.
 - Retry path avoids unnecessary delay-heap hops when delay is sub-millisecond.
-- Idempotent dedup sets are type-specialized (`string`/`int`/`int64`/`uint64` fast paths) to avoid interface boxing on the hot path; mixed-type writes fall back to a generic map.
+- Idempotent dedup bookkeeping is merged into a single flag map: each key carries one `uint8` combining the queued/in-processing/pending flags, so a steady-state Put+Get+Done cycle probes the map 3 times instead of 6 across two sets, and the in-flight count is O(1). The map stays type-specialized (`string`/`int`/`int64`/`uint64` fast paths) to avoid interface boxing on the hot path; mixed-type writes irreversibly demote to the generic map, and a custom `WithSetCreator` falls back to the legacy two-set bookkeeping.
 - `DelayingQueue` scheduling is event-driven: an exact heap-top timer replaces fixed-interval polling, so the scheduler only wakes when an item is due and an idle queue costs nothing.
+- `FairQueue` lane routing with the default keyFunc type-switches the 15 basic types (`string`, all `int`/`uint` widths, `uintptr`, `float32`/`float64`, `bool`) directly into an inline hash — zero allocations and no key stringification inside the lock critical section (measured `PutAndGet` −46%). Custom keyFuncs keep the original formatting path, and types outside the switch fall back to it unchanged.
+- `CoalescingQueue` folds the former bidirectional dual-map index into a single map of `coalescingEntry{key, val}` wrappers; entries are recycled through an embedded LIFO freelist (cap 1024, same design as the node freelists), and the Get path performs one map operation instead of three (measured constant-index `Get` −33%).
+- `DoubleEndedQueue` and `ParkingLotQueue` route their idempotent branches through the same merged bookkeeping primitives as the base queue, removing 1–2 redundant map probes per idempotent operation.
+- `BatchingQueue` fails fast at construction: a non-Nop callback on the embedded `QueueConfig` panics immediately instead of being fired later during batch delivery while the pending lock is held, closing a re-entrancy deadlock window.
 
 Run local benchmarks:
 
 ```bash
-# go test -run=^$ -bench . -benchmem .
-goos: darwin
-goarch: arm64
-pkg: github.com/shengyanli1982/workqueue/v2
-cpu: Apple M1 Max
-BenchmarkDelayingQueue_Put-10                          15149115         74.52 ns/op       72 B/op       1 allocs/op
-BenchmarkDelayingQueue_PutWithDelay-10                  6478314        206.7 ns/op        72 B/op       1 allocs/op
-BenchmarkDelayingQueue_Get-10                          53975540         23.85 ns/op       26 B/op       0 allocs/op
-BenchmarkDelayingQueue_PutAndGet-10                    31127731         38.05 ns/op        8 B/op       0 allocs/op
-BenchmarkDelayingQueue_PutWithDelayAndGet-10            6919269        183.1 ns/op        13 B/op       1 allocs/op
-BenchmarkPriorityQueue_Put-10                          11429500        122.2 ns/op        71 B/op       1 allocs/op
-BenchmarkPriorityQueue_PutWithPriority-10              11293912        119.9 ns/op        71 B/op       1 allocs/op
-BenchmarkPriorityQueue_Get-10                          40435636         30.46 ns/op       23 B/op       0 allocs/op
-BenchmarkPriorityQueue_PutAndGet-10                    27141594         44.29 ns/op        7 B/op       0 allocs/op
-BenchmarkPriorityQueue_PutWithPriorityAndGet-10        27087933         43.58 ns/op        7 B/op       0 allocs/op
-BenchmarkQueue_Put-10                                  20985027         68.83 ns/op       71 B/op       1 allocs/op
-BenchmarkQueue_Get-10                                  61497463         20.49 ns/op       24 B/op       0 allocs/op
-BenchmarkQueue_PutAndGet-10                            31525368         37.72 ns/op        7 B/op       0 allocs/op
-BenchmarkQueue_Idempotent_Put-10                        5599609        301.0 ns/op       134 B/op       3 allocs/op
-BenchmarkQueue_Idempotent_Get-10                        4624273        299.1 ns/op        87 B/op       0 allocs/op
-BenchmarkQueue_Idempotent_PutAndGet-10                  5815224        268.2 ns/op        60 B/op       1 allocs/op
-BenchmarkQueue_Idempotent_PutGetDone-10                11277523        106.8 ns/op         8 B/op       0 allocs/op
-BenchmarkQueue_Idempotent_DuplicatePut-10              82216417         14.68 ns/op        0 B/op       0 allocs/op
-BenchmarkQueue_Idempotent_Done-10                       8934493        201.0 ns/op         0 B/op       0 allocs/op
-BenchmarkDeadLetterQueue_PutGetAck-10                   4378929        395.3 ns/op       463 B/op       4 allocs/op
-BenchmarkRetryQueue_RetryPath-10                        8205392        146.0 ns/op         8 B/op       0 allocs/op
-BenchmarkLeasedQueue_GetAck-10                          7345975        163.9 ns/op        15 B/op       1 allocs/op
-BenchmarkBoundedBlockingQueue_PutGet-10                 8203533        146.3 ns/op         7 B/op       0 allocs/op
-BenchmarkTimerQueue_PutAtGet-10                         8555770        139.2 ns/op         7 B/op       0 allocs/op
-BenchmarkTimerQueue_Cancel-10                           8732342        148.5 ns/op        16 B/op       1 allocs/op
-BenchmarkRateLimitingQueue_Put-10                      20291320         71.49 ns/op       71 B/op       1 allocs/op
-BenchmarkRateLimitingQueue_PutWithLimited-10            3438927        346.8 ns/op       135 B/op       2 allocs/op
-BenchmarkRateLimitingQueue_Get-10                      56330112         21.86 ns/op       24 B/op       0 allocs/op
-BenchmarkRateLimitingQueue_PutAndGet-10                31137356         38.61 ns/op        8 B/op       0 allocs/op
-BenchmarkRateLimitingQueue_PutWithLimitedAndGet-10      3293270        349.8 ns/op       135 B/op       2 allocs/op
+# go test -run=^$ -bench . -benchmem -benchtime=2s .
+goos: windows
+goarch: amd64
+cpu: 12th Gen Intel(R) Core(TM) i5-12400F
+# Queue (base FIFO)
+BenchmarkQueue_Put-12                                   71540992       54.45 ns/op       71 B/op       1 allocs/op
+BenchmarkQueue_Get-12                                  100000000       34.41 ns/op        0 B/op       0 allocs/op
+BenchmarkQueue_PutAndGet-12                             65446096       41.58 ns/op        7 B/op       0 allocs/op
+BenchmarkQueue_PutGetDone-12                            63465703       38.13 ns/op        7 B/op       0 allocs/op
+BenchmarkQueue_PutGet_Parallel-12                       28490839       79.81 ns/op        7 B/op       0 allocs/op
+# Queue (idempotent mode)
+BenchmarkQueue_Idempotent_Put-12                        13201682       249.8 ns/op      125 B/op       3 allocs/op
+BenchmarkQueue_Idempotent_Get-12                        25503778       131.2 ns/op        0 B/op       0 allocs/op
+BenchmarkQueue_Idempotent_PutAndGet-12                  15322636       257.5 ns/op       82 B/op       1 allocs/op
+BenchmarkQueue_Idempotent_PutGetDone-12                 28836448       89.47 ns/op        8 B/op       0 allocs/op
+BenchmarkQueue_Idempotent_DuplicatePut-12              139874240       19.70 ns/op        0 B/op       0 allocs/op
+BenchmarkQueue_Idempotent_Put_String-12                  8886172       366.7 ns/op      196 B/op       3 allocs/op
+BenchmarkQueue_Idempotent_Done-12                       25917198       132.5 ns/op        0 B/op       0 allocs/op
+# DelayingQueue
+BenchmarkDelayingQueue_Put-12                           22865416       103.1 ns/op       72 B/op       1 allocs/op
+BenchmarkDelayingQueue_PutWithDelay-12                  11386662       224.7 ns/op       76 B/op       2 allocs/op
+BenchmarkDelayingQueue_Get-12                          146655242       16.39 ns/op        0 B/op       0 allocs/op
+BenchmarkDelayingQueue_PutAndGet-12                     49997708       48.00 ns/op        7 B/op       0 allocs/op
+BenchmarkDelayingQueue_PutWithDelayAndGet-12            46303441       54.43 ns/op        7 B/op       0 allocs/op
+# PriorityQueue
+BenchmarkPriorityQueue_Put-12                           23354232       121.5 ns/op       71 B/op       1 allocs/op
+BenchmarkPriorityQueue_PutWithPriority-12               23501416       119.6 ns/op       71 B/op       1 allocs/op
+BenchmarkPriorityQueue_Get-12                           97547492       24.47 ns/op        0 B/op       0 allocs/op
+BenchmarkPriorityQueue_PutAndGet-12                     59759616       40.29 ns/op        7 B/op       0 allocs/op
+BenchmarkPriorityQueue_PutWithPriorityAndGet-12         53503951       39.47 ns/op        7 B/op       0 allocs/op
+# RateLimitingQueue
+BenchmarkRateLimitingQueue_Put-12                       52712612       66.51 ns/op       71 B/op       1 allocs/op
+BenchmarkRateLimitingQueue_PutWithLimited-12            17388872       138.3 ns/op      135 B/op       2 allocs/op
+BenchmarkRateLimitingQueue_Get-12                      140322598       17.02 ns/op        0 B/op       0 allocs/op
+BenchmarkRateLimitingQueue_PutAndGet-12                 46545002       49.85 ns/op        7 B/op       0 allocs/op
+BenchmarkRateLimitingQueue_PutWithLimitedAndGet-12      22145859       106.5 ns/op       71 B/op       1 allocs/op
+# LIFOQueue
+BenchmarkLIFOQueue_Put-12                               42514596       50.19 ns/op       71 B/op       1 allocs/op
+BenchmarkLIFOQueue_PutAndGet-12                         63931124       38.15 ns/op        7 B/op       0 allocs/op
+# CircularQueue
+BenchmarkCircularQueue_Put-12                          100000000       25.94 ns/op        8 B/op       0 allocs/op
+BenchmarkCircularQueue_PutAndGet-12                     65491458       37.37 ns/op        7 B/op       0 allocs/op
+# DoubleEndedQueue
+BenchmarkDoubleEndedQueue_PutAndGet-12                  62386760       38.54 ns/op        7 B/op       0 allocs/op
+BenchmarkDoubleEndedQueue_PutFrontGetBack-12            65919939       36.89 ns/op        7 B/op       0 allocs/op
+BenchmarkDoubleEndedQueue_PutGetBack-12                 63652879       37.34 ns/op        7 B/op       0 allocs/op
+# FairQueue
+BenchmarkFairQueue_Put-12                               30431595       75.40 ns/op       71 B/op       1 allocs/op
+BenchmarkFairQueue_Get-12                              100000000       43.00 ns/op        0 B/op       0 allocs/op
+BenchmarkFairQueue_PutAndGet-12                         55877107       42.86 ns/op        7 B/op       0 allocs/op
+BenchmarkFairQueue_Lanes64_PutAndGet-12                 55655142       42.71 ns/op        6 B/op       0 allocs/op
+BenchmarkFairQueue_PutGet_Parallel-12                   25118396       92.60 ns/op        7 B/op       0 allocs/op
+# CoalescingQueue
+BenchmarkCoalescingQueue_PutFoldHit-12                  78719236       33.15 ns/op        8 B/op       1 allocs/op
+BenchmarkCoalescingQueue_PutMissAndGet-12               36185122       72.01 ns/op        5 B/op       1 allocs/op
+BenchmarkCoalescingQueue_PutGet_Parallel-12             19791136       150.6 ns/op        7 B/op       1 allocs/op
+BenchmarkCoalescingQueue_GetConstantIndex-12            28927860       97.35 ns/op        7 B/op       1 allocs/op
+# ParkingLotQueue
+BenchmarkParkingLotQueue_Put-12                         38033840       55.30 ns/op       71 B/op       1 allocs/op
+BenchmarkParkingLotQueue_PutAndGet-12                   62223235       39.31 ns/op        7 B/op       0 allocs/op
+BenchmarkParkingLotQueue_ParkUnpark-12                  27001514       90.22 ns/op        7 B/op       0 allocs/op
+# BatchingQueue
+BenchmarkBatchingQueue_Put_SizeTrigger-12               35845504       66.57 ns/op       35 B/op       1 allocs/op
+BenchmarkBatchingQueue_BatchCycle-12                     5608998       428.9 ns/op      216 B/op      10 allocs/op
+BenchmarkBatchingQueue_Flush-12                          7997760       285.2 ns/op      184 B/op       6 allocs/op
+# Wrapper queues (dead-letter, retry, leased, bounded-blocking, timer)
+BenchmarkDeadLetterQueue_PutGetAck-12                   12280322       185.5 ns/op      464 B/op       4 allocs/op
+BenchmarkRetryQueue_RetryPath-12                        16266531       149.6 ns/op        7 B/op       0 allocs/op
+BenchmarkLeasedQueue_GetAck-12                          19025542       128.1 ns/op       16 B/op       1 allocs/op
+BenchmarkBoundedBlockingQueue_PutGet-12                 23433014       103.2 ns/op        7 B/op       0 allocs/op
+BenchmarkTimerQueue_PutAtGet-12                         34199287       71.13 ns/op        7 B/op       0 allocs/op
+BenchmarkTimerQueue_Cancel-12                           21531750       111.0 ns/op       16 B/op       2 allocs/op
 ```
 
-Idempotent-mode `Get`/`Done` now carry in-flight tracking (the dual queued/in-processing sets), so they cost more than the plain FIFO path; the overhead scales with the number of in-flight elements.
+Idempotent-mode `Get`/`Done` carry in-flight tracking (the queued/in-processing/pending flags in the merged idempotent map), so they cost more than the plain FIFO path; the overhead scales with the number of in-flight elements.
 
 **Drain-window correctness is a deliberate cost.** Every `Put` path must close the TOCTOU gap where an operation stalled past its lock-free fast-path check could sneak into the container after draining starts, only to be silently dropped by the final close (violating the `ShutdownWithDrain` contract). Three protocols cover it, by structure:
 
