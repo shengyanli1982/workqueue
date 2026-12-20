@@ -11,13 +11,23 @@
 //   - LeasedQueue：租约队列，消费方获取带租约的元素，超时未确认自动回队
 //   - BoundedBlockingQueue：有界阻塞队列，固定容量、满时阻塞生产者、空时阻塞消费者（不支持幂等配置，构造时 panic 拒绝）
 //   - TimerQueue：定时队列，按绝对时间点或相对时长调度入队
+//   - LIFOQueue：后进先出队列（别名 Stack），最近入队的元素最先被消费
+//   - CircularQueue：环形队列，固定容量、满时覆盖最旧元素（不支持幂等配置，构造时 panic 拒绝）
+//   - DoubleEndedQueue：双端队列（别名 Deque），支持 PutFront 队首插入与 GetBack 队尾弹出
+//   - FairQueue：公平队列，按 key 划分 lane，同 key FIFO、跨 key round-robin，防止单一 key 洪泛饿死其他 key
+//   - CoalescingQueue：合并队列，同 key 重复 Put 折叠为队内至多一个待处理元素，值 latest-wins 并保持首次入队位置（不支持幂等配置，构造时 panic 拒绝）
+//   - ParkingLotQueue：停车场队列，外部信号驱动的显式 Park（处理中元素停入停车场）/Unpark（点名搬回队尾）；不计失败、无定时器、无后台协程，与 Retry（失败驱动）/Delaying（时间驱动）/Leased（超时驱动）正交边界，停放项不阻塞优雅关停
+//   - BatchingQueue：批处理队列，Put 元素先进待批缓冲，size/timeout（首元素开窗）/手动 Flush 任一触发后整批（[]any）作为单元素投递内层，Get/Done 以整批为单位；两级关停——Shutdown 立即关停丢弃 pending 并计数（DiscardedPending），ShutdownWithDrain 先强制成批（trigger="drain"）再排空不丢数据（不支持幂等配置，构造时 panic 拒绝）
 //
 // 核心设计理念：
 //
 //   - 幂等语义：开启 WithValueIdempotent 后，相同值不会被重复入队。
-//     支持范围为复用基础队列幂等簿记的队列（Queue/RetryQueue/LeasedQueue/
-//     DeadLetterQueue/TimerQueue 等）；BoundedBlockingQueue 与 PriorityQueue
-//     因结构不兼容（信号量令牌配对/堆序无法与挂起标记、Done 重入队协同），
+//     支持范围为复用基础队列幂等簿记的队列（Queue/LIFOQueue/DoubleEndedQueue/
+//     FairQueue/ParkingLotQueue/RetryQueue/LeasedQueue/DeadLetterQueue/TimerQueue
+//     等）；BoundedBlockingQueue、PriorityQueue、CircularQueue、CoalescingQueue
+//     与 BatchingQueue 因结构不兼容（信号量令牌配对/堆序无法与挂起标记、
+//     Done 重入队协同/环形覆盖会使被逐出值滞留在幂等 pending 集合中/
+//     折叠原位换值与全值去重失同步/批值 []any 不可比较），
 //     构造时 panic 拒绝该配置（fail-fast）
 //   - 优雅关停：所有队列均支持 Shutdown 立即关停与 ShutdownWithDrain 等待在途项处理完毕
 //   - 阻塞消费：通过 GetWithContext 或 BoundedBlockingQueue 实现生产者-消费者模型的自然阻塞

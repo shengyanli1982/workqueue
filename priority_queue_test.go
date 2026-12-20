@@ -282,7 +282,8 @@ func TestPriorityQueueImpl_RejectsIdempotentConfig(t *testing.T) {
 		"workqueue: PriorityQueue does not support WithValueIdempotent: "+
 			"PutWithPriority bypasses the inner idempotent bookkeeping and "+
 			"Done re-enqueues into the FIFO list instead of the heap, so "+
-			"priority would be lost; use Queue, RetryQueue, LeasedQueue, "+
+			"priority would be lost; use Queue, LIFOQueue, DoubleEndedQueue, "+
+			"FairQueue, ParkingLotQueue, RetryQueue, LeasedQueue, "+
 			"DeadLetterQueue or TimerQueue for idempotent semantics",
 		func() { NewPriorityQueue(config) },
 	)

@@ -153,6 +153,33 @@ type BoundedBlockingQueue = interface {
 	GetWithContext(ctx context.Context) (value any, err error)
 }
 
+// CircularQueue 固定容量环形队列，满时自动覆盖最旧元素（保持 FIFO 消费序）。
+// 与 BoundedBlockingQueue 不同，满时不阻塞生产者，而是丢弃最早入队的元素；
+// 不支持幂等配置，构造时 panic 拒绝（fail-fast）。
+// Cap 返回 int64：选型与内部 container.Len 的计数类型对齐，
+// 容量与长度口径同型，避免跨层比较时的 int/int64 转换。
+type CircularQueue = interface {
+	Queue
+
+	Cap() int64
+}
+
+// DoubleEndedQueue 双端队列（deque）：Put/Get 为 FIFO 方向（队尾入、队首出），
+// PutFront/GetBack 提供队首插入与队尾弹出。复用基础队列的幂等簿记、阻塞消费
+// 与优雅关停能力。别名为 Deque。
+// 幂等模式下元素处于处理中时，PutFront 仅打挂起标记，Done 重入队统一
+// 追加至队尾（前插语义在该路径退化）。
+type DoubleEndedQueue = interface {
+	Queue
+
+	PutFront(value any) error
+
+	GetBack() (value any, err error)
+}
+
+// Deque 为 DoubleEndedQueue 的别名，在双端队列场景下提供更简洁的名称。
+type Deque = DoubleEndedQueue
+
 // TimerQueue 在基础队列上提供按绝对时间调度入队。
 type TimerQueue = interface {
 	Queue
@@ -164,6 +191,93 @@ type TimerQueue = interface {
 	Cancel(value any) bool
 
 	HeapRange(fn func(value any, at int64) bool)
+}
+
+// FairQueue 按 key 划分 lane 的公平队列：同 key FIFO、跨 key round-robin，
+// 防止单一 key 洪泛饿死其他 key；key 数超过 lane 数时同桶退化 FIFO。
+// v1 无新增方法，复用基础队列的幂等簿记、阻塞消费与优雅关停能力。
+type FairQueue = interface {
+	Queue
+}
+
+// CoalescingQueue 合并队列：同 key 重复 Put 折叠为队内至多一个待处理元素，
+// 值 latest-wins，保持首次入队位置，适用于高频状态同步类场景。
+// 不支持 WithValueIdempotent，构造时 panic 拒绝（fail-fast）。
+// v1 边界：元素被 Get 后同 key 新 Put 产生独立新元素，不做 processing-挂起折叠。
+type CoalescingQueue = interface {
+	Queue
+}
+
+// ParkingLotQueue 停车场队列：外部信号驱动的显式停放/搬回。与其他扩展队列的
+// 正交边界——RetryQueue 由失败驱动（处理失败按策略自动重入队）、
+// DelayingQueue/TimerQueue 由时间驱动（到期自动入队）、LeasedQueue 由超时驱动
+// （租约到期自动回队）；ParkingLotQueue 不计失败、无定时器、无后台协程，
+// 停放与搬回完全由调用方显式触发（如依赖就绪、资源释放、外部事件到来）。
+//
+// 停车场语义：
+//   - Park 将处理中元素（已 Get 未 Done）搬入停车场，内部完成 Done 等价簿记，
+//     停放项不参与 drain 判定、不阻塞 ShutdownWithDrain；
+//   - Unpark 点名搬回主队列队尾并唤醒阻塞消费者；UnparkAll 按停放 FIFO 序全部搬回；
+//     drain 期间两者拒绝（元素滞留停放区，随关停丢弃并计数）；
+//   - 关停时停放项被丢弃并计数（DiscardedParked，镜像 DiscardedDelayed 经
+//     可选接口断言暴露，非本接口成员）。
+type ParkingLotQueue = interface {
+	Queue
+
+	// Park 将处理中元素（已 Get 未 Done）停入停车场。成功时内部已完成 Done
+	// 等价簿记（幂等：移出 processing 并清除挂起标记；非幂等：递减在途计数），
+	// 调用方不得再对该值调用 Done。
+	// 幂等模式 value 不在处理中时返回 ErrElementNotProcessing；非幂等模式
+	// best-effort（对齐 Done 的非幂等语义，无簿记校验）。关停后返回
+	// ErrQueueIsClosed；drain 期间不拒绝 Park（停放项让出 drain 判定，放行）。
+	Park(value any) error
+
+	// Unpark 将停放元素点名搬回主队列队尾并唤醒阻塞消费者。
+	// 命中返回 true，未停放返回 false；关停后安全 no-op 返回 false。
+	// drain 期间拒绝（返回 false，与 Put 的 drain 拒绝对齐）：元素滞留
+	// 停放区，随关停丢弃并计数（DiscardedParked）。
+	Unpark(value any) bool
+
+	// UnparkAll 按停放 FIFO 序将全部停放元素搬回主队列队尾，返回实际搬回数量。
+	// 关停后安全 no-op 返回 0；drain 期间拒绝（返回 0）：元素滞留停放区，
+	// 随关停丢弃并计数（DiscardedParked）。
+	UnparkAll() int
+
+	// LenParked 返回停车场当前元素数量。
+	LenParked() int
+
+	// Parked 返回停车场元素的 FIFO 序（停放序）快照副本，副本可安全修改。
+	Parked() []any
+}
+
+// BatchingQueue 批处理队列：Put 的元素先进入待批缓冲（pending），size（攒满
+// batchSize）、timeout（批窗口到期）、manual（Flush）任一触发后，整批（[]any）
+// 作为单个元素投递内层队列；Get 返回批、Done 整批确认（批即 Get 返回值，
+// 直接委托内层）。
+//
+// 语义与边界：
+//   - Len = pending 元素数 + 内层已投递批数；PendingLen 单独返回待批缓冲元素数；
+//   - 缓冲期 GetWithContext 阻塞等待，批就绪投递内层后自动唤醒（复用内层
+//     broadcast 机制，零额外唤醒代码）；
+//   - 批内批间 FIFO 保序：批投递序 = 成批序，批内序 = Put 序；
+//   - 批窗口为首元素开窗语义（对齐 kafka-go linger.ms）：首元素进入空缓冲
+//     即开始计时，后续元素不重置、不延长窗口；
+//   - v1 不设 pending 上限：消费停滞时缓冲持续增长，调用方自行监控 PendingLen；
+//   - 不支持 WithValueIdempotent，构造时 panic 拒绝（fail-fast）：批值 []any
+//     不可比较，幂等集合无法承载。
+//
+// 两级关停：Shutdown 立即关停并丢弃 pending（计数经 DiscardedPending 可选
+// 接口断言暴露，镜像 DiscardedDelayed 先例，非本接口成员）；ShutdownWithDrain
+// 先将 pending 强制成批投递内层（trigger="drain"，不丢数据）再委托内层排空。
+type BatchingQueue = interface {
+	Queue
+
+	// Flush 手动触发成批：将 pending 缓冲整体作为一批投递内层队列。
+	// 返回是否实际成批；pending 为空返回 false，重复调用幂等安全。
+	Flush() bool
+
+	// PendingLen 返回待批缓冲当前元素数量。
+	PendingLen() int
 }
 
 // QueueCallback 定义基础队列生命周期回调。
@@ -239,6 +353,48 @@ type LeasedQueueCallback = interface {
 	OnNack(value any, reason error)
 }
 
+// CoalescingQueueCallback 扩展合并队列回调。
+type CoalescingQueueCallback = interface {
+	QueueCallback
+
+	// OnCoalesce 在同 key Put 折叠发生时触发（锁外）：oldValue 为被替换的
+	// 队内旧值，newValue 为本次 Put 的最新值。
+	OnCoalesce(oldValue any, newValue any)
+}
+
+// ParkingLotQueueCallback 扩展停车场队列回调。
+type ParkingLotQueueCallback = interface {
+	QueueCallback
+
+	// OnPark 在元素成功停入停车场后触发（锁外）；失败的 Park 不触发。
+	OnPark(value any)
+
+	// OnUnpark 在停放元素搬回主队列后触发（锁外）；UnparkAll 逐元素按
+	// FIFO 停放序触发。未命中的 Unpark 不触发。
+	OnUnpark(value any)
+}
+
+// BatchingQueueCallback 扩展批处理队列回调。
+type BatchingQueueCallback = interface {
+	QueueCallback
+
+	// OnBatch 在整批成功投递内层队列后触发（锁外）。trigger 取值枚举：
+	//   - "size"：pending 攒满 batchSize 同步成批；
+	//   - "timeout"：批窗口（batchTimeout）到期成批；
+	//   - "flush"：Flush 手动触发成批；
+	//   - "drain"：ShutdownWithDrain 强制成批。
+	//
+	// 共享切片契约：batch 与在队元素是同一 []any 切片实例（共享底层数组），
+	// 回调内只读、禁止任何修改（改写/排序/原地 append 会写穿队内元素）；
+	// 与 Values/Parked 的快照副本语义不同，此处不做防御性拷贝
+	// （保持成批路径零额外分配）。需要留存批内容时自行复制。
+	OnBatch(batch []any, trigger string)
+
+	// OnDiscard 在立即关停（Shutdown）丢弃 pending 缓冲时触发（锁外），
+	// values 为被丢弃的待批元素（Put 序）。
+	OnDiscard(values []any)
+}
+
 // Limiter 决定元素下一次允许入队的等待时长。
 type Limiter = interface {
 	When(value any) time.Duration
@@ -257,6 +413,13 @@ type RetryPolicy = interface {
 
 // RetryKeyFunc 生成重试计数所使用的稳定 key。
 type RetryKeyFunc = func(value any) string
+
+// FairKeyFunc 生成公平队列划分 lane 所使用的稳定 key。
+// key 在队列锁内执行（container Push 位于 Put/Done 重入队的临界区内）：
+// 必须快速、无副作用，禁止在 fn 中回调本队列任何方法（死锁风险），
+// 契约同 queueImpl.Range 的 fn。
+// 稳定 key 要求：同值必须恒得同 key，否则 Done 重入队会发生 lane 漂移。
+type FairKeyFunc = func(value any) string
 
 // Set 抽象了幂等模式下使用的集合能力。
 type Set = interface {
@@ -295,8 +458,8 @@ type container = interface {
 // wrapInternalList 适配 list.List 到 container。
 type wrapInternalList struct{ *lst.List }
 
-func (sl *wrapInternalList) Push(value any)                     { sl.List.PushBack(value.(*lst.Node)) }
-func (sl *wrapInternalList) Pop() any                           { return sl.List.PopFront() }
+func (sl *wrapInternalList) Push(value any) { sl.List.PushBack(value.(*lst.Node)) }
+func (sl *wrapInternalList) Pop() any       { return sl.List.PopFront() }
 func (sl *wrapInternalList) Range(fn func(value any) bool) {
 	sl.List.Range(func(node *lst.Node) bool { return fn(node) })
 }
@@ -304,8 +467,19 @@ func (sl *wrapInternalList) Range(fn func(value any) bool) {
 // wrapInternalHeap 适配 heap.RBTree 到 container。
 type wrapInternalHeap struct{ *hp.RBTree }
 
-func (sh *wrapInternalHeap) Push(value any)                     { sh.RBTree.Push(value.(*lst.Node)) }
-func (sh *wrapInternalHeap) Pop() any                           { return sh.RBTree.Pop() }
+func (sh *wrapInternalHeap) Push(value any) { sh.RBTree.Push(value.(*lst.Node)) }
+func (sh *wrapInternalHeap) Pop() any       { return sh.RBTree.Pop() }
 func (sh *wrapInternalHeap) Range(fn func(value any) bool) {
 	sh.RBTree.Range(func(node *lst.Node) bool { return fn(node) })
+}
+
+// wrapInternalStack 适配 list.List 到 container，Pop 方向为栈语义（尾部弹出）。
+// Push 尾插、Pop 尾出实现后进先出；Slice/Len/Cleanup 复用嵌入 List 的能力，
+// 其中 Range 因签名差异（func(*Node)bool vs func(any)bool）需显式桥接。
+type wrapInternalStack struct{ *lst.List }
+
+func (sl *wrapInternalStack) Push(value any) { sl.List.PushBack(value.(*lst.Node)) }
+func (sl *wrapInternalStack) Pop() any       { return sl.List.PopBack() }
+func (sl *wrapInternalStack) Range(fn func(value any) bool) {
+	sl.List.Range(func(node *lst.Node) bool { return fn(node) })
 }

@@ -27,7 +27,8 @@ type boundedBlockingQueueImpl struct {
 //
 // 不支持 WithValueIdempotent：幂等标记与 Done 重入队会破坏双 channel 信号
 // 与元素的 1:1 配对，导致 Get 永久阻塞。构造期 fail-fast 拒绝该组合；
-// 幂等语义请使用 Queue/RetryQueue/LeasedQueue/DeadLetterQueue/TimerQueue。
+// 幂等语义请使用 Queue/LIFOQueue/DoubleEndedQueue/FairQueue/ParkingLotQueue/
+// RetryQueue/LeasedQueue/DeadLetterQueue/TimerQueue。
 func NewBoundedBlockingQueue(config *BoundedBlockingQueueConfig) BoundedBlockingQueue {
 	config = isBoundedBlockingQueueConfigEffective(config)
 
@@ -35,8 +36,8 @@ func NewBoundedBlockingQueue(config *BoundedBlockingQueueConfig) BoundedBlocking
 		panic("workqueue: BoundedBlockingQueue does not support WithValueIdempotent: " +
 			"idempotent pending-marker and Done-requeue break the 1:1 pairing " +
 			"between items tokens and inner elements, hanging Get forever; " +
-			"use Queue, RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue " +
-			"for idempotent semantics")
+			"use Queue, LIFOQueue, DoubleEndedQueue, FairQueue, ParkingLotQueue, " +
+			"RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue for idempotent semantics")
 	}
 
 	capacity := config.capacity

@@ -135,8 +135,8 @@ func TestBoundedBlockingQueue_RejectsIdempotentConfig(t *testing.T) {
 		"workqueue: BoundedBlockingQueue does not support WithValueIdempotent: "+
 			"idempotent pending-marker and Done-requeue break the 1:1 pairing "+
 			"between items tokens and inner elements, hanging Get forever; "+
-			"use Queue, RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue "+
-			"for idempotent semantics",
+			"use Queue, LIFOQueue, DoubleEndedQueue, FairQueue, ParkingLotQueue, "+
+			"RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue for idempotent semantics",
 		func() { NewBoundedBlockingQueue(config) },
 	)
 }

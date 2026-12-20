@@ -11,7 +11,7 @@
 
 `workqueue` is a production-oriented queue toolkit for Go teams that want high throughput, clear failure semantics, and predictable behavior under concurrency.
 
-You can start with a simple FIFO queue, then evolve to delayed, prioritized, leased, retryable, dead-letter, timed, bounded-blocking, or rate-limited execution without changing your mental model.
+You can start with a simple FIFO queue, then evolve to LIFO (stack), circular (overwrite-oldest), double-ended (deque), fair (multi-tenant lanes), coalescing (latest-wins state sync), parking-lot (explicit hold/release), batching (size/time-triggered bulk delivery), delayed, prioritized, leased, retryable, dead-letter, timed, bounded-blocking, or rate-limited execution without changing your mental model.
 
 ## Why Teams Choose WorkQueue
 
@@ -19,7 +19,7 @@ You can start with a simple FIFO queue, then evolve to delayed, prioritized, lea
 - **Built for hot paths**: object pooling (`sync.Pool`), short lock critical sections, and `O(log n)` scheduling structures.
 - **Clear reliability semantics**: explicit errors, shutdown guarantees, idempotent mode, retry policy, and lease expiration recovery.
 - **Cross-platform confidence**: CI runs `go test -v ./...` on Linux, macOS, and Windows.
-- **Evidence over slogans**: the repo includes `321` tests and `118` benchmarks (current tree count).
+- **Evidence over slogans**: the repo includes `455` tests and `155` benchmarks (counted as top-level Test/Benchmark functions).
 
 ## Queue Portfolio
 
@@ -33,11 +33,18 @@ You can start with a simple FIFO queue, then evolve to delayed, prioritized, lea
 | `DeadLetterQueue`      | Failure isolation          | Dead-letter capture, ack, and requeue                                                                                                                             |
 | `LeasedQueue`          | At-least-once workers      | Lease ID, ack/nack/extend, expired lease requeue, plus `OnNack` reason callback and `LeaseInfos` inspection                                                       |
 | `BoundedBlockingQueue` | Backpressure control       | Capacity-limited blocking `Put/Get` with `context.Context` (rejects `WithValueIdempotent` at construction)                                                        |
-| `TimerQueue`           | Scheduled tasks            | Exact-time enqueue (`PutAt`/`PutAfter`), cancellation, and in-place update on same-value reschedule                                                               |
+| `TimerQueue`           | Scheduled tasks            | Exact-time enqueue (`PutAt`/`PutAfter`), cancellation, and in-place update on same-value reschedule                                                              |
+| `LIFOQueue` (alias `Stack`) | Undo stacks, DFS, backtracking | Last-in-first-out ordering (most recent element consumed first); reuses base-queue idempotent dedup, blocking `GetWithContext`, and graceful `ShutdownWithDrain` |
+| `CircularQueue`        | Bounded latest-wins buffers | Fixed-capacity ring that overwrites the oldest element when full (non-blocking producers), `Cap()` inspection (rejects `WithValueIdempotent` at construction)    |
+| `DoubleEndedQueue` (alias `Deque`) | Work stealing, sliding-window scheduling | FIFO `Put`/`Get` plus `PutFront`/`GetBack` for front insertion and back removal; full idempotent dedup support                                                   |
+| `FairQueue`            | Multi-tenant fair scheduling | Key-partitioned lanes: FIFO within a key, round-robin across keys, so one flooding key cannot starve the others; `WithLanes` sizing, buckets degrade to FIFO when keys outnumber lanes (idempotent-compatible) |
+| `CoalescingQueue`      | High-frequency state sync    | Duplicate `Put`s under the same key fold into a single pending element (latest-wins, original position kept) with an `OnCoalesce` callback; a fresh `Put` after `Get` creates a new element (rejects `WithValueIdempotent` at construction) |
+| `ParkingLotQueue`      | Dependency-gated processing  | Explicit `Park`/`Unpark` of in-processing elements driven by external signals (no failure counting, no timers, no background goroutine); parked items never block `ShutdownWithDrain` and are discarded at close (`DiscardedParked`) |
+| `BatchingQueue`        | Log/metric bulk upload       | Buffers `Put`s into a pending batch delivered as one `[]any` element on size, timeout (window opens at the first element), or manual `Flush` trigger; whole-batch `Get`/`Done`, blocking `GetWithContext` wakes on batch readiness, `ShutdownWithDrain` force-forms the final batch (no data loss) while `Shutdown` discards pending (`DiscardedPending`) (rejects `WithValueIdempotent` at construction) |
 
 ## Quick Start
 
-Requires Go 1.21+ (CI matrix: 1.21.x–1.25.x on Linux, macOS, and Windows).
+Requires Go 1.23+ (CI matrix: 1.23.x–1.26.x on Linux, macOS, and Windows).
 
 ```bash
 go get github.com/shengyanli1982/workqueue/v2
@@ -142,7 +149,7 @@ Idempotent-mode `Get`/`Done` now carry in-flight tracking (the dual queued/in-pr
 
 ## Graceful Shutdown & Blocking Consumption
 
-**Graceful shutdown.** All nine queue variants implement `ShutdownWithDrain(ctx context.Context) error`, exposed through the optional `DrainableQueue` interface (io.Closer-style type assertion):
+**Graceful shutdown.** All queue variants implement `ShutdownWithDrain(ctx context.Context) error`, exposed through the optional `DrainableQueue` interface (io.Closer-style type assertion):
 
 - Once draining starts, new `Put`s are rejected (`ErrQueueIsClosed`) while `Get`/`Done` keep working so consumers can finish.
 - Drain-phase visibility: `IsDraining()`, exposed through the optional `DrainingQueue` interface (io.Closer-style type assertion), reports `true` while `ShutdownWithDrain` is in progress (`IsClosed()` stays `false`), so a producer rejected with `ErrQueueIsClosed` can tell "draining" from "closed". After the drain completes both report `true`; after an immediate `Shutdown()`, `IsDraining()` stays `false`.
@@ -157,7 +164,7 @@ Idempotent-mode `Get`/`Done` now carry in-flight tracking (the dual queued/in-pr
 - Opt-in: queues that never call it pay nothing on the default path.
 - `LeasedQueue` additionally provides `GetWithLeaseWithContext(ctx, timeout)` via type assertion.
 
-**Idempotent in-flight semantics.** In idempotent mode, a `Put` for an element that is in processing (`Get`-ed, not yet `Done`-ed) is accepted, and the element is re-enqueued at `Done` time — the controller resync pattern. Idempotent mode is supported by the queues built on the base-queue bookkeeping (`Queue`, `RetryQueue`, `LeasedQueue`, `DeadLetterQueue`, `TimerQueue`, etc.); `BoundedBlockingQueue` and `PriorityQueue` reject `WithValueIdempotent` with a panic at construction, because their semaphore-token pairing / heap ordering are structurally incompatible with pending-marker and `Done`-requeue semantics.
+**Idempotent in-flight semantics.** In idempotent mode, a `Put` for an element that is in processing (`Get`-ed, not yet `Done`-ed) is accepted, and the element is re-enqueued at `Done` time — the controller resync pattern. Idempotent mode is supported by the queues built on the base-queue bookkeeping (`Queue`, `LIFOQueue`, `DoubleEndedQueue`, `FairQueue`, `ParkingLotQueue`, `RetryQueue`, `LeasedQueue`, `DeadLetterQueue`, `TimerQueue`, etc.); `BoundedBlockingQueue`, `PriorityQueue`, `CircularQueue`, `CoalescingQueue`, and `BatchingQueue` reject `WithValueIdempotent` with a panic at construction, because their semaphore-token pairing / heap ordering / ring overwrite / in-place value folding / non-comparable `[]any` batch values are structurally incompatible with pending-marker and `Done`-requeue semantics.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -185,7 +192,7 @@ if err := q.(wkq.DrainableQueue).ShutdownWithDrain(ctx); err != nil {
 
 ## Observability
 
-`MetricsRecorder` is a built-in recorder with no third-party dependencies. It implements all eight callback interfaces, so a single recorder can be passed to `WithCallback` on any queue config:
+`MetricsRecorder` is a built-in recorder with no third-party dependencies. It implements all eleven callback interfaces, so a single recorder can be passed to `WithCallback` on any queue config:
 
 ```go
 rec := wkq.NewMetricsRecorder()
@@ -193,7 +200,7 @@ q := wkq.NewQueue(wkq.NewQueueConfig().WithCallback(rec))
 
 // ... run workload ...
 
-s := rec.Snapshot() // Adds, Gets, Dones, Retries, RetryExhausteds, PullErrors, ScheduleErrors, Unfinished
+s := rec.Snapshot() // Adds, Gets, Dones, Retries, RetryExhausteds, PullErrors, ScheduleErrors, Coalesces, Parks, Unparks, Batches, Discards, Unfinished
 depth := q.Len()    // depth stays pull-style: combine it with the counters yourself
 ```
 
@@ -208,6 +215,7 @@ Inspection APIs (all return lock-internal copies, safe to iterate without touchi
 | `RetryQueue.RequeueCounts()`                        | retry counts keyed by `RetryKeyFunc`                                                                                                                                          |
 | `InFlight()` (optional `InFlightQueue` interface)   | in-processing elements in idempotent mode (`Get`-ed, not yet `Done`-ed); returns nil in non-idempotent mode                                                                   |
 | `IsDraining()` (optional `DrainingQueue` interface) | drain-phase state: `true` while `ShutdownWithDrain` is in progress (`IsClosed()` still `false`); both `true` once drained and closed; `false` after an immediate `Shutdown()` |
+| `ParkingLotQueue.Parked()` / `LenParked()`           | parked elements snapshot (FIFO park order) and count; parked items never block drain and are discarded at close (`DiscardedParked()` via type assertion)                     |
 
 ## Retry & Rate-limiting Additions
 
@@ -238,7 +246,7 @@ When the policy refuses further retries, the value is put into the dead-letter q
 ## Reliability by Design
 
 - **Shutdown safety**: every queue variant exposes `Shutdown()` (immediate close with guarded one-time behavior, semantics unchanged) and `ShutdownWithDrain(ctx)` (graceful close; see [Graceful Shutdown & Blocking Consumption](#graceful-shutdown--blocking-consumption)).
-- **In-flight safety**: in idempotent mode, queued and in-processing elements are tracked in separate sets, so a re-`Put` of an in-flight element is accepted and the element is safely re-enqueued at `Done` time. (Supported by `Queue`/`RetryQueue`/`LeasedQueue`/`DeadLetterQueue`/`TimerQueue`, etc.; `BoundedBlockingQueue` and `PriorityQueue` reject the config at construction.)
+- **In-flight safety**: in idempotent mode, queued and in-processing elements are tracked in separate sets, so a re-`Put` of an in-flight element is accepted and the element is safely re-enqueued at `Done` time. (Supported by `Queue`/`LIFOQueue`/`DoubleEndedQueue`/`FairQueue`/`ParkingLotQueue`/`RetryQueue`/`LeasedQueue`/`DeadLetterQueue`/`TimerQueue`, etc.; `BoundedBlockingQueue`, `PriorityQueue`, `CircularQueue`, `CoalescingQueue`, and `BatchingQueue` reject the config at construction.)
 - **Typed failure contracts**: explicit errors such as `ErrQueueIsClosed`, `ErrQueueIsEmpty`, `ErrRetryExhausted`, `ErrLeaseNotFound`.
 - **Recovery primitives**: retry with policy, dead-letter workflows, lease-expiration requeue.
 - **Observability hooks**: callbacks for put/get/done, delay, priority, retry, dead-letter, rate-limited, and nack events; see [Observability](#observability) for the built-in recorder and inspection APIs.
@@ -256,6 +264,13 @@ Runnable demos:
 - [`examples/leased_queue`](./examples/leased_queue/demo.go)
 - [`examples/timer_queue`](./examples/timer_queue/demo.go)
 - [`examples/bounded_blocking_queue`](./examples/bounded_blocking_queue/demo.go)
+- [`examples/lifo_queue`](./examples/lifo_queue/demo.go)
+- [`examples/circular_queue`](./examples/circular_queue/demo.go)
+- [`examples/double_ended_queue`](./examples/double_ended_queue/demo.go)
+- [`examples/fair_queue`](./examples/fair_queue/demo.go)
+- [`examples/coalescing_queue`](./examples/coalescing_queue/demo.go)
+- [`examples/parking_lot_queue`](./examples/parking_lot_queue/demo.go)
+- [`examples/batching_queue`](./examples/batching_queue/demo.go)
 - [`examples/rate_limiters`](./examples/rate_limiters/demo.go)
 
 Run any demo directly:

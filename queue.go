@@ -11,20 +11,20 @@ import (
 
 // queueImpl 基础队列实现，支持可选幂等语义。
 type queueImpl struct {
-	closed      atomic.Bool
-	draining    atomic.Bool  // drain 开始时置位，drain 期间 IsClosed 保持 false
-	once        sync.Once
-	lock        sync.Mutex
-	config      *QueueConfig
-	list        container
-	elementpool *lst.NodePool
-	state       Set          // 幂等去重集合
-	processing  Set          // 幂等模式：已 Get 未 Done 的处理中元素
-	trackInFlight bool       // 非幂等 + WithDrainTracking 时启用 in-flight 计数
-	inFlight    atomic.Int64
-	broadcast   chan struct{} // GetWithContext 唤醒信号，惰性创建，未使用时为 nil
-	waiters     atomic.Int64  // 当前阻塞等待的消费者数量
-	closedCh    chan struct{} // 关停时关闭，唤醒全部等待者
+	closed        atomic.Bool
+	draining      atomic.Bool // drain 开始时置位，drain 期间 IsClosed 保持 false
+	once          sync.Once
+	lock          sync.Mutex
+	config        *QueueConfig
+	list          container
+	elementpool   *lst.NodePool
+	state         Set  // 幂等去重集合
+	processing    Set  // 幂等模式：已 Get 未 Done 的处理中元素
+	trackInFlight bool // 非幂等 + WithDrainTracking 时启用 in-flight 计数
+	inFlight      atomic.Int64
+	broadcast     chan struct{} // GetWithContext 唤醒信号，惰性创建，未使用时为 nil
+	waiters       atomic.Int64  // 当前阻塞等待的消费者数量
+	closedCh      chan struct{} // 关停时关闭，唤醒全部等待者
 }
 
 // NewQueue 创建基础队列。

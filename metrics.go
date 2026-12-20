@@ -17,6 +17,11 @@ type MetricsRecorder struct {
 	retryExhausteds atomic.Int64
 	pullErrors      atomic.Int64
 	scheduleErrors  atomic.Int64
+	coalesces       atomic.Int64
+	parks           atomic.Int64
+	unparks         atomic.Int64
+	batches         atomic.Int64
+	discards        atomic.Int64
 }
 
 // NewMetricsRecorder 创建指标记录器。
@@ -34,6 +39,9 @@ var (
 	_ RetryQueueCallback        = (*MetricsRecorder)(nil)
 	_ DeadLetterQueueCallback   = (*MetricsRecorder)(nil)
 	_ LeasedQueueCallback       = (*MetricsRecorder)(nil)
+	_ CoalescingQueueCallback   = (*MetricsRecorder)(nil)
+	_ ParkingLotQueueCallback   = (*MetricsRecorder)(nil)
+	_ BatchingQueueCallback     = (*MetricsRecorder)(nil)
 )
 
 // MetricsSnapshot 累计计数的只读快照。
@@ -60,12 +68,33 @@ type MetricsSnapshot struct {
 	// ScheduleErrors 累计 OnScheduleError 事件数。
 	ScheduleErrors int64
 
+	// Coalesces 累计 OnCoalesce 事件数（同 key Put 折叠次数）。
+	Coalesces int64
+
+	// Parks 累计 OnPark 事件数（元素停入停车场次数）。
+	Parks int64
+
+	// Unparks 累计 OnUnpark 事件数（停放元素搬回次数，UnparkAll 逐元素计数）。
+	Unparks int64
+
+	// Batches 累计 OnBatch 事件数（批成功投递次数，含 size/timeout/flush/drain 全部触发源）。
+	Batches int64
+
+	// Discards 累计 OnDiscard 事件数（立即关停丢弃 pending 缓冲的次数）。
+	Discards int64
+
 	// Unfinished 已 Get 未 Done 的在途数量（Gets - Dones）。
 	// 幂等模式下等于真实在途；非幂等模式下为 best-effort，需结合消费方纪律解读。
+	// 注意：Park 触发 OnPark 而非 OnDone，停放中的元素仍计入 Unfinished。
+	// BatchingQueue 场景粒度说明：Adds 按元素计、Gets/Dones 按批计
+	// （Get/Done 对象为整批 []any），Unfinished 为批粒度在途数，
+	// 不可与 Adds 做元素粒度的差值混算。
 	Unfinished int64
 }
 
 // Snapshot 返回累计计数快照，仅原子读、零分配。
+// 计数粒度以回调事件对象为准：BatchingQueue 场景 Adds 按元素计、
+// Gets/Dones 按批计，跨字段差值须先对齐粒度（见 Unfinished 字段注释）。
 func (r *MetricsRecorder) Snapshot() MetricsSnapshot {
 	gets := r.gets.Load()
 	dones := r.dones.Load()
@@ -78,6 +107,11 @@ func (r *MetricsRecorder) Snapshot() MetricsSnapshot {
 		RetryExhausteds: r.retryExhausteds.Load(),
 		PullErrors:      r.pullErrors.Load(),
 		ScheduleErrors:  r.scheduleErrors.Load(),
+		Coalesces:       r.coalesces.Load(),
+		Parks:           r.parks.Load(),
+		Unparks:         r.unparks.Load(),
+		Batches:         r.batches.Load(),
+		Discards:        r.discards.Load(),
 		Unfinished:      gets - dones,
 	}
 }
@@ -129,3 +163,18 @@ func (r *MetricsRecorder) OnRequeueDead(*DeadLetter, Queue) {}
 
 // OnNack 租约 nack 事件，空实现。
 func (r *MetricsRecorder) OnNack(any, error) {}
+
+// OnCoalesce 累计一次同 key Put 折叠事件。
+func (r *MetricsRecorder) OnCoalesce(any, any) { r.coalesces.Add(1) }
+
+// OnPark 累计一次元素停放事件。
+func (r *MetricsRecorder) OnPark(any) { r.parks.Add(1) }
+
+// OnUnpark 累计一次停放元素搬回事件（UnparkAll 逐元素计数）。
+func (r *MetricsRecorder) OnUnpark(any) { r.unparks.Add(1) }
+
+// OnBatch 累计一次批成功投递事件（size/timeout/flush/drain 触发源合并计数）。
+func (r *MetricsRecorder) OnBatch([]any, string) { r.batches.Add(1) }
+
+// OnDiscard 累计一次立即关停丢弃 pending 缓冲事件。
+func (r *MetricsRecorder) OnDiscard([]any) { r.discards.Add(1) }

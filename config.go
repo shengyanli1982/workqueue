@@ -2,6 +2,7 @@ package workqueue
 
 import (
 	"fmt"
+	"math/bits"
 	"strconv"
 	"time"
 
@@ -54,9 +55,9 @@ var defaultRetryKeyFunc = func(value any) string {
 
 // QueueConfig 定义基础队列配置。
 type QueueConfig struct {
-	callback   QueueCallback
-	idempotent bool
-	setCreator NewSetFunc
+	callback      QueueCallback
+	idempotent    bool
+	setCreator    NewSetFunc
 	drainTracking bool // 非幂等模式下启用 in-flight 计数，供 drain 判定使用
 }
 
@@ -283,6 +284,40 @@ func isBoundedBlockingQueueConfigEffective(c *BoundedBlockingQueueConfig) *Bound
 	return c
 }
 
+// CircularQueueConfig 定义环形队列配置。
+type CircularQueueConfig struct {
+	QueueConfig
+	capacity int
+}
+
+// NewCircularQueueConfig 返回带默认值的环形队列配置。
+func NewCircularQueueConfig() *CircularQueueConfig {
+	return &CircularQueueConfig{
+		QueueConfig: *NewQueueConfig(),
+		capacity:    1024,
+	}
+}
+
+// WithCapacity 设置环形队列容量上限。
+func (c *CircularQueueConfig) WithCapacity(capacity int) *CircularQueueConfig {
+	c.capacity = capacity
+	return c
+}
+
+func isCircularQueueConfigEffective(c *CircularQueueConfig) *CircularQueueConfig {
+	if c != nil {
+		c.QueueConfig = *isQueueConfigEffective(&c.QueueConfig)
+
+		if c.capacity <= 0 {
+			c.capacity = 1024
+		}
+	} else {
+		c = NewCircularQueueConfig()
+	}
+
+	return c
+}
+
 // TimerQueueConfig 定义定时队列配置。
 type TimerQueueConfig struct {
 	QueueConfig
@@ -489,5 +524,238 @@ func isRateLimitingQueueConfigEffective(c *RateLimitingQueueConfig) *RateLimitin
 	} else {
 		c = NewRateLimitingQueueConfig()
 	}
+	return c
+}
+
+// FairQueueConfig 定义公平队列配置。
+type FairQueueConfig struct {
+	QueueConfig
+	keyFunc FairKeyFunc
+	lanes   int
+}
+
+// NewFairQueueConfig 返回带默认值的公平队列配置。
+func NewFairQueueConfig() *FairQueueConfig {
+	return &FairQueueConfig{
+		QueueConfig: *NewQueueConfig(),
+		keyFunc:     defaultRetryKeyFunc,
+		lanes:       defaultFairLanes,
+	}
+}
+
+// WithKeyFunc 设置公平队列 key 生成函数。
+// keyFunc 在队列锁内执行，契约见 FairKeyFunc。
+func (c *FairQueueConfig) WithKeyFunc(fn FairKeyFunc) *FairQueueConfig {
+	c.keyFunc = fn
+	return c
+}
+
+// WithLanes 设置 lane 数量；非 2 的幂在配置校验时向上取整到最近 2 的幂。
+func (c *FairQueueConfig) WithLanes(lanes int) *FairQueueConfig {
+	c.lanes = lanes
+	return c
+}
+
+// defaultFairLanes 公平队列默认 lane 数量。
+const defaultFairLanes = 64
+
+// maxFairLanes 正 int 可表示的最大 lane 数（最大 2 的幂：64 位平台 2^62、
+// 32 位平台 2^30）。非 2 的幂的 lanes 超出该上限时向上取整结果无法用正 int
+// 表示，钳制到该值（消除修复前逐位左移越过位宽溢出为 0 导致的死循环）。
+const maxFairLanes = 1 << (strconv.IntSize - 2)
+
+// isFairQueueConfigEffective 补全公平队列配置默认值。
+// lanes 非 2 的幂时向上取整到最近 2 的幂：lane 定位采用哈希掩码
+// （hash & (lanes-1)），仅当 lanes 为 2 的幂时掩码结果均匀且免取模。
+// 取整经 bits.Len64 O(1) 计算位宽（1<<Len64(lanes) 即向上取整结果），
+// 超过 maxFairLanes 的极端输入钳制到该上限，任何输入均不死循环、不溢出。
+func isFairQueueConfigEffective(c *FairQueueConfig) *FairQueueConfig {
+	if c != nil {
+		c.QueueConfig = *isQueueConfigEffective(&c.QueueConfig)
+
+		if c.keyFunc == nil {
+			c.keyFunc = defaultRetryKeyFunc
+		}
+		if c.lanes <= 0 {
+			c.lanes = defaultFairLanes
+		}
+		if c.lanes&(c.lanes-1) != 0 {
+			// 向上取整到最近 2 的幂；超出正 int 可表示范围时钳制到上限。
+			if c.lanes > maxFairLanes {
+				c.lanes = maxFairLanes
+			} else {
+				c.lanes = 1 << bits.Len64(uint64(c.lanes))
+			}
+		}
+	} else {
+		c = NewFairQueueConfig()
+	}
+
+	return c
+}
+
+// CoalescingQueueConfig 定义合并队列配置。
+type CoalescingQueueConfig struct {
+	QueueConfig
+	callback CoalescingQueueCallback
+	keyFunc  RetryKeyFunc
+}
+
+// NewCoalescingQueueConfig 返回带默认值的合并队列配置。
+func NewCoalescingQueueConfig() *CoalescingQueueConfig {
+	return &CoalescingQueueConfig{
+		QueueConfig: *NewQueueConfig(),
+		callback:    NewNopCoalescingQueueCallbackImpl(),
+		keyFunc:     defaultRetryKeyFunc,
+	}
+}
+
+// WithCallback 设置合并队列回调，同步覆写嵌套层回调为同一实例。
+func (c *CoalescingQueueConfig) WithCallback(cb CoalescingQueueCallback) *CoalescingQueueConfig {
+	c.callback = cb
+	c.QueueConfig.callback = cb
+
+	return c
+}
+
+// WithKeyFunc 设置合并 key 生成函数（复用 RetryKeyFunc 类型）。
+// keyFunc 是用户代码，Put 路径在锁外调用。
+func (c *CoalescingQueueConfig) WithKeyFunc(fn RetryKeyFunc) *CoalescingQueueConfig {
+	c.keyFunc = fn
+	return c
+}
+
+// isCoalescingQueueConfigEffective 补全合并队列配置默认值。
+// 回调合并规则：顶层覆盖，嵌套层回调恒指向同一 CoalescingQueueCallback。
+// nil 配置同样走归一化路径（而非直接返回构造默认值）：保证
+// NewCoalescingQueueConfig 内嵌的基础 Nop 回调也被顶层实例覆盖，
+// Put 折叠路径锁外触发的 callback.(CoalescingQueueCallback) 断言恒成功
+// （统一归一化写法镜像 isParkingLotQueueConfigEffective）。
+func isCoalescingQueueConfigEffective(c *CoalescingQueueConfig) *CoalescingQueueConfig {
+	if c == nil {
+		c = NewCoalescingQueueConfig()
+	}
+
+	c.QueueConfig = *isQueueConfigEffective(&c.QueueConfig)
+
+	if c.callback == nil {
+		c.callback = NewNopCoalescingQueueCallbackImpl()
+	}
+	if c.keyFunc == nil {
+		c.keyFunc = defaultRetryKeyFunc
+	}
+	c.QueueConfig.callback = c.callback
+
+	return c
+}
+
+// ParkingLotQueueConfig 定义停车场队列配置。
+type ParkingLotQueueConfig struct {
+	QueueConfig
+	callback ParkingLotQueueCallback
+}
+
+// NewParkingLotQueueConfig 返回带默认值的停车场队列配置。
+func NewParkingLotQueueConfig() *ParkingLotQueueConfig {
+	return &ParkingLotQueueConfig{
+		QueueConfig: *NewQueueConfig(),
+		callback:    NewNopParkingLotQueueCallbackImpl(),
+	}
+}
+
+// WithCallback 设置停车场队列回调，同步覆写嵌套层回调为同一实例。
+func (c *ParkingLotQueueConfig) WithCallback(cb ParkingLotQueueCallback) *ParkingLotQueueConfig {
+	c.callback = cb
+	c.QueueConfig.callback = cb
+
+	return c
+}
+
+// isParkingLotQueueConfigEffective 补全停车场队列配置默认值。
+// 回调合并规则：顶层覆盖，嵌套层回调恒指向同一 ParkingLotQueueCallback。
+// nil 配置同样走归一化路径（而非直接返回构造默认值）：保证
+// NewParkingLotQueueConfig 内嵌的基础 Nop 回调也被顶层实例覆盖，
+// Park/Unpark 锁外触发的 callback.(ParkingLotQueueCallback) 断言恒成功。
+func isParkingLotQueueConfigEffective(c *ParkingLotQueueConfig) *ParkingLotQueueConfig {
+	if c == nil {
+		c = NewParkingLotQueueConfig()
+	}
+
+	c.QueueConfig = *isQueueConfigEffective(&c.QueueConfig)
+
+	if c.callback == nil {
+		c.callback = NewNopParkingLotQueueCallbackImpl()
+	}
+	c.QueueConfig.callback = c.callback
+
+	return c
+}
+
+// BatchingQueueConfig 定义批处理队列配置。
+type BatchingQueueConfig struct {
+	QueueConfig
+	callback     BatchingQueueCallback
+	batchSize    int           // size 触发阈值：pending 攒满即同步成批
+	batchTimeout time.Duration // 批窗口时长：首元素进入空缓冲开窗计时
+}
+
+// NewBatchingQueueConfig 返回带默认值的批处理队列配置。
+func NewBatchingQueueConfig() *BatchingQueueConfig {
+	return &BatchingQueueConfig{
+		QueueConfig:  *NewQueueConfig(),
+		callback:     NewNopBatchingQueueCallbackImpl(),
+		batchSize:    100,
+		batchTimeout: time.Second,
+	}
+}
+
+// WithBatchSize 设置 size 触发阈值；<=0 在配置校验时回退默认值 100。
+func (c *BatchingQueueConfig) WithBatchSize(size int) *BatchingQueueConfig {
+	c.batchSize = size
+	return c
+}
+
+// WithBatchTimeout 设置批窗口时长（首元素进入空缓冲开窗计时）；
+// <=0 在配置校验时回退默认值 1s。
+func (c *BatchingQueueConfig) WithBatchTimeout(timeout time.Duration) *BatchingQueueConfig {
+	c.batchTimeout = timeout
+	return c
+}
+
+// WithCallback 设置批处理队列回调。
+//
+// 四层继承原则的文档化偏差（对比其余队列 WithCallback 的嵌套同步惯例）：
+// 只设外层 callback，不同步 QueueConfig.callback（内层保持基础 Nop）。理由：
+// 内层值域是批（[]any）、外层值域是元素，共用同一实例会使 OnPut 同时收到
+// 元素与批的双重语义（计数虚高、事件流混乱）；内层保持 Nop 也确保
+// pendingLock 持锁成批路径（锁序 pendingLock→内层锁单向）内无用户回调，
+// 不被回调重入破坏。消费侧事件（OnGet/OnDone）由外层覆写
+// Get/GetWithContext/Done 补发，事件覆盖不缺位。
+func (c *BatchingQueueConfig) WithCallback(cb BatchingQueueCallback) *BatchingQueueConfig {
+	c.callback = cb
+	return c
+}
+
+// isBatchingQueueConfigEffective 补全批处理队列配置默认值。
+// batchSize/batchTimeout <=0 回退默认（100 / 1s）；nil 配置同样走统一
+// 归一化路径（镜像 isParkingLotQueueConfigEffective）。嵌套 QueueConfig.callback
+// 仅判空补位、不被外层实例覆盖——回调接线的文档化偏差见 WithCallback 注释。
+func isBatchingQueueConfigEffective(c *BatchingQueueConfig) *BatchingQueueConfig {
+	if c == nil {
+		c = NewBatchingQueueConfig()
+	}
+
+	c.QueueConfig = *isQueueConfigEffective(&c.QueueConfig)
+
+	if c.callback == nil {
+		c.callback = NewNopBatchingQueueCallbackImpl()
+	}
+	if c.batchSize <= 0 {
+		c.batchSize = 100
+	}
+	if c.batchTimeout <= 0 {
+		c.batchTimeout = time.Second
+	}
+
 	return c
 }
