@@ -714,3 +714,101 @@ func TestBatchingQueueImpl_ConcurrentStorm(t *testing.T) {
 	assert.Equal(t, int64(0), q.(interface{ DiscardedPending() int64 }).DiscardedPending())
 	assert.Zero(t, q.PendingLen())
 }
+
+// batchingInnerCallbackPanicMsg 是 BatchingQueue 拒绝内层回调配置的 panic 文案，
+// 复制实现侧文案，经 PanicsWithValue 钉住逐字节一致。
+const batchingInnerCallbackPanicMsg = "workqueue: BatchingQueue does not allow configuring the embedded QueueConfig callback: " +
+	"the inner queue callback must stay the base Nop implementation; " +
+	"a non-Nop inner callback fires during batch delivery while the outer pendingLock is still held " +
+	"(lock order pendingLock -> inner lock is one-way), so any call back into Put/Flush/Len/PendingLen " +
+	"deadlocks on the non-reentrant mutex; " +
+	"use BatchingQueueConfig.WithCallback to receive batching events"
+
+// TestBatchingQueueImpl_RejectsInnerCallbackConfig 钉住构造期 fail-fast（P2-CORR-1）：
+// 经内嵌 QueueConfig.WithCallback（公开 API）设置的非基础 Nop 内层回调被 panic 拒绝，
+// 关闭"持 pendingLock 成批路径触发用户回调 → 回调重入取 pendingLock → sync.Mutex
+// 不可重入死锁"的绕过窗口。显式设置基础 Nop 实例为内层回调合法（行为等价默认接线）。
+func TestBatchingQueueImpl_RejectsInnerCallbackConfig(t *testing.T) {
+	t.Run("NonNopInnerCallbackPanics", func(t *testing.T) {
+		config := NewBatchingQueueConfig()
+		config.QueueConfig.WithCallback(&testBatchingQueueCallback{})
+
+		assert.PanicsWithValue(t, batchingInnerCallbackPanicMsg,
+			func() { NewBatchingQueue(config) },
+			"constructor must fail fast on a non-Nop inner queue callback")
+	})
+
+	t.Run("ExplicitBaseNopIsAllowed", func(t *testing.T) {
+		config := NewBatchingQueueConfig()
+		config.QueueConfig.WithCallback(NewNopQueueCallbackImpl())
+
+		q := NewBatchingQueue(config)
+		defer q.Shutdown()
+		assert.NoError(t, q.Put("x"))
+	})
+}
+
+// reentrantInnerCallback 内层队列回调：OnPut 触发即回调外层 Flush（pendingLock
+// 重入），先经 entered 通道向测试方报告回调已被触发（一次性 close 语义）。
+// 仅用于死锁窗口复现测试。
+type reentrantInnerCallback struct {
+	entered chan struct{}
+	flush   func() bool
+}
+
+var _ QueueCallback = (*reentrantInnerCallback)(nil)
+
+func (c *reentrantInnerCallback) OnPut(any) {
+	close(c.entered)
+	c.flush()
+}
+
+func (c *reentrantInnerCallback) OnGet(any)  {}
+func (c *reentrantInnerCallback) OnDone(any) {}
+
+// TestBatchingQueueImpl_InnerCallbackReentryDeadlockWindow 复现并钉住 P2-CORR-1
+// 的底层接线风险（超时保护，禁止裸死锁挂死测试进程）：内层回调非 Nop 时，
+// size 触发路径 Put -> flushPendingLocked（持 pendingLock）-> 内层 Put -> 内层
+// OnPut（此刻 pendingLock 仍持有）-> 回调内调用 Flush -> pendingLock.Lock 重入
+// -> sync.Mutex 不可重入 -> 确定性死锁。
+// 本测试经直接构造 impl 绕过 NewBatchingQueue 的构造期 panic 门（该门正是
+// 针对本风险的防御），复现死锁证据以证明门的必要性；若未来接线重构（内层
+// 回调移出 pendingLock 临界区）使 Put 正常返回，本测试将失败——提示构造期
+// 门可随之放宽。死锁 goroutine 永久滞留（持锁阻塞），进程退出不受影响。
+func TestBatchingQueueImpl_InnerCallbackReentryDeadlockWindow(t *testing.T) {
+	var q *batchingQueueImpl
+	inner := &reentrantInnerCallback{
+		entered: make(chan struct{}, 1),
+		flush:   func() bool { return q.Flush() },
+	}
+
+	// 直接构造（镜像 NewBatchingQueue 主体，跳过 panic 门与 timer goroutine——
+	// size 触发路径不依赖 timer）。
+	config := isBatchingQueueConfigEffective(
+		NewBatchingQueueConfig().WithBatchSize(1).WithBatchTimeout(time.Hour))
+	config.QueueConfig.WithCallback(inner)
+	q = &batchingQueueImpl{
+		Queue:   NewQueue(&config.QueueConfig),
+		config:  config,
+		pending: make([]any, 0, 1),
+		wake:    make(chan struct{}, 1),
+		closed:  make(chan struct{}),
+	}
+
+	putDone := make(chan error, 1)
+	go func() { putDone <- q.Put("x") }()
+
+	// 死锁复现必须带超时保护：回调已触发 + Put 在超时窗口内未返回 = 重入死锁。
+	select {
+	case <-inner.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inner OnPut was never fired: size trigger did not deliver the batch")
+	}
+
+	select {
+	case err := <-putDone:
+		t.Fatalf("expected the reentrant inner callback to deadlock, Put returned: %v", err)
+	case <-time.After(500 * time.Millisecond):
+		// 死锁复现成功：Put goroutine 持 pendingLock 阻塞在重入 Lock()。
+	}
+}

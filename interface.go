@@ -426,12 +426,15 @@ type RetryKeyFunc = func(value any) string
 // 契约同 queueImpl.Range 的 fn。
 // 稳定 key 要求：同值必须恒得同 key，否则 Done 重入队会发生 lane 漂移。
 //
-// 警示：默认实现（defaultRetryKeyFunc）仅对 string/int/int64/uint64/bool
-// 五种基本类型有特化快路径，其余类型（struct/指针/slice 等）一律回退
+// 警示：默认实现（defaultRetryKeyFunc）本体仅对 string/int/int64/uint64/bool
+// 五种类型有字符串化特化，但 FairQueue 以默认 keyFunc 构造时实际直哈覆盖
+// 面更宽——int/int8-int64、uint/uint8-uint64、uintptr、float32/64、bool、
+// string 均经 fairValueLane 直哈快路径定位 lane（零分配零格式化，不落入
+// 回退），仅直哈未覆盖类型（struct/指针/slice 等）才在锁内走
 // fmt.Sprintf("%T:%#v") 反射格式化（伴随堆分配，嵌套结构代价更高）；
 // 锁内执行会显著放大临界区，高并发下吞吐塌方、延迟长尾。
-// 入队值为非基本类型时必须经 FairQueueConfig.WithKeyFunc 自定义廉价实现，
-// 禁止在高并发热路径使用默认实现。
+// 入队值为直哈未覆盖类型时必须经 FairQueueConfig.WithKeyFunc 自定义廉价
+// 实现，禁止在高并发热路径使用默认实现。
 type FairKeyFunc = func(value any) string
 
 // Set 抽象了幂等模式下使用的集合能力。

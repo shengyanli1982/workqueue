@@ -15,8 +15,8 @@ import (
 // 锁纪律（锁序铁律：pendingLock→内层锁，单向）：
 //   - flushPendingLocked 持 pendingLock 调内层 Put，保证批投递序=成批序；
 //     严禁任何内层持锁路径反向取 pendingLock（外层回调一律锁外触发，
-//     内层回调恒为基础 Nop——回调接线的文档化偏差见 WithCallback 注释，
-//     持锁成批路径内因此无用户代码）；
+//     内层回调恒为基础 Nop——接线偏差见 WithCallback 注释，NewBatchingQueue
+//     构造期 fail-fast 拒绝非 Nop 内层回调，持锁成批路径内因此无用户代码）；
 //   - Len 两段式取锁不嵌套（镜像 delayingQueueImpl.Len）；
 //   - timer goroutine 的 flush 路径与 Put/Flush 共用同一 flushPendingLocked
 //     辅助（Locked 后缀约定：调用方须已持有 pendingLock）；
@@ -52,6 +52,13 @@ type batchingQueueImpl struct {
 // unhashable type）。构造期 fail-fast 拒绝；幂等语义请使用
 // Queue/LIFOQueue/DoubleEndedQueue/FairQueue/ParkingLotQueue/RetryQueue/
 // LeasedQueue/DeadLetterQueue/TimerQueue。
+//
+// 不支持经内嵌 QueueConfig.WithCallback 配置内层回调：内层回调必须保持
+// 基础 Nop（接线偏差见 BatchingQueueConfig.WithCallback 注释）。size 触发的
+// 成批路径在 pendingLock 临界区内调内层 Put，非 Nop 内层回调会在持锁期间
+// 触发用户代码，回调重入取 pendingLock 时构成 sync.Mutex 不可重入死锁。
+// 构造期 fail-fast 拒绝（显式设置基础 Nop 实例合法，行为等价默认接线）；
+// 批处理事件请使用 BatchingQueueConfig.WithCallback。
 func NewBatchingQueue(config *BatchingQueueConfig) BatchingQueue {
 	config = isBatchingQueueConfigEffective(config)
 
@@ -61,6 +68,18 @@ func NewBatchingQueue(config *BatchingQueueConfig) BatchingQueue {
 			"the idempotent state set's TryAdd on it triggers a runtime panic (hash of unhashable type); " +
 			"use Queue, LIFOQueue, DoubleEndedQueue, FairQueue, ParkingLotQueue, " +
 			"RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue for idempotent semantics")
+	}
+
+	// 内层回调接线防御（P2-CORR-1）：经内嵌 QueueConfig.WithCallback（公开
+	// API 路径）设置的非基础 Nop 回调会在持 pendingLock 的成批路径内触发
+	// 用户代码，回调重入取 pendingLock 构成确定性死锁，构造期拒绝。
+	if _, isBaseNop := config.QueueConfig.callback.(*queueCallbackImpl); !isBaseNop {
+		panic("workqueue: BatchingQueue does not allow configuring the embedded QueueConfig callback: " +
+			"the inner queue callback must stay the base Nop implementation; " +
+			"a non-Nop inner callback fires during batch delivery while the outer pendingLock is still held " +
+			"(lock order pendingLock -> inner lock is one-way), so any call back into Put/Flush/Len/PendingLen " +
+			"deadlocks on the non-reentrant mutex; " +
+			"use BatchingQueueConfig.WithCallback to receive batching events")
 	}
 
 	q := &batchingQueueImpl{

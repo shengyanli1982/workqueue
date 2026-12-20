@@ -58,15 +58,18 @@ func (q *doubleEndedQueueImpl) PutFront(value any) error {
 	}
 
 	if q.config.idempotent {
-		if q.processing.Contains(value) {
-			// 元素处理中：打挂起标记，真实重入队推迟到 Done 时完成。
-			q.state.TryAdd(value)
+		// putMark 单原语完成旧"processing.Contains 判定 + state.TryAdd
+		// 打标/判重"的组合簿记（默认路径合并为一次 map 读改写），
+		// 与 queueImpl.Put 同款合并原语调用。
+		switch q.idem.putMark(value) {
+		case idemPending:
+			// 元素处理中：已打挂起标记，真实重入队推迟到 Done 时完成。
+			// 挂起标记不产生立即可消费项，不唤醒等待者。
 			q.lock.Unlock()
-		} else {
-			if !q.state.TryAdd(value) {
-				q.lock.Unlock()
-				return ErrElementAlreadyExist
-			}
+		case idemDuplicate:
+			q.lock.Unlock()
+			return ErrElementAlreadyExist
+		default: // idemAdded
 			last := q.getNodeLocked()
 			last.Value = value
 			q.list.PushFront(last)
@@ -86,7 +89,7 @@ func (q *doubleEndedQueueImpl) PutFront(value any) error {
 }
 
 // GetBack 非阻塞弹出队尾元素。逐行镜像 queueImpl.Get 与 popLocked 的簿记
-// （幂等：state.TryRemove + processing.TryAdd；非幂等：drainTracking 时 inFlight 计数），
+// （幂等：idem.popTransfer 搬运在队→处理中；非幂等：drainTracking 时 inFlight 计数），
 // 唯一差异是弹出方向为队尾（list.PopBack）。队列空返回 ErrQueueIsEmpty，
 // 关停返回 ErrQueueIsClosed；锁内归还节点（putNodeLocked，镜像 queueImpl.Get），
 // 出锁后触发 OnGet 回调。
@@ -107,8 +110,10 @@ func (q *doubleEndedQueueImpl) GetBack() (any, error) {
 	value := back.Value
 
 	if q.config.idempotent {
-		q.state.TryRemove(value)
-		q.processing.TryAdd(value)
+		// popTransfer 单原语完成旧"state.TryRemove + processing.TryAdd"
+		// 组合搬运（默认路径合并为一次 map 读改写），
+		// 与 queueImpl.popLocked 同款合并原语调用。
+		q.idem.popTransfer(value)
 	} else if q.trackInFlight {
 		q.inFlight.Add(1)
 	}

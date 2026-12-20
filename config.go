@@ -542,9 +542,11 @@ type FairQueueConfig struct {
 }
 
 // NewFairQueueConfig 返回带默认值的公平队列配置。
-// 默认 keyFunc 为 defaultRetryKeyFunc：仅 string/int/int64/uint64/bool 有
-// 特化快路径，其余类型在队列锁内走 fmt.Sprintf("%T:%#v") 反射格式化；
-// 入队值为非基本类型时必须经 WithKeyFunc 自定义（警示见 FairKeyFunc）。
+// 默认 keyFunc 为 defaultRetryKeyFunc：常见基本类型（int/int8-int64、
+// uint/uint8-uint64、uintptr、float32/64、bool、string）经 fairValueLane
+// 直哈快路径定位 lane（零分配零格式化），仅直哈未覆盖类型（struct/指针/
+// slice 等）在队列锁内走 fmt.Sprintf("%T:%#v") 反射格式化；
+// 入队值为直哈未覆盖类型时必须经 WithKeyFunc 自定义（警示见 FairKeyFunc）。
 func NewFairQueueConfig() *FairQueueConfig {
 	return &FairQueueConfig{
 		QueueConfig: *NewQueueConfig(),

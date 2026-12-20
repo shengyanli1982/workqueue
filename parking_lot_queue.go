@@ -65,10 +65,10 @@ func NewParkingLotQueue(config *ParkingLotQueueConfig) ParkingLotQueue {
 
 // Put 覆写嵌入 queueImpl：幂等模式下增加 parkedSet 检查，非幂等模式直接委托。
 // parked 视同已存在（规格决策）：停放期间同值 Put 返回 ErrElementAlreadyExist。
-// 检查必须与 state.TryAdd 在同一临界区完成——若锁外检查后委托，与并发 Park
+// 检查必须与幂等标记在同一临界区完成——若锁外检查后委托，与并发 Park
 // 存在 TOCTOU 窗口，同一 value 会同时进入主队列与停车场（双区域违例，
-// Unpark 后产生重复元素）。幂等分支逐行镜像 queueImpl.Put（先例为
-// doubleEndedQueueImpl.PutFront），唯一差异是新增停放拦截。
+// Unpark 后产生重复元素）。幂等分支用 idem.putMark 合并原语逐行对齐
+// queueImpl.Put（先例为 doubleEndedQueueImpl.PutFront），唯一差异是新增停放拦截。
 func (q *parkingLotQueueImpl) Put(value any) error {
 
 	if !q.config.idempotent {
@@ -97,15 +97,19 @@ func (q *parkingLotQueueImpl) Put(value any) error {
 		q.lock.Unlock()
 		return ErrElementAlreadyExist
 	}
-	if q.processing.Contains(value) {
-		// 元素处理中：打挂起标记，真实重入队推迟到 Done 时完成。
-		q.state.TryAdd(value)
+	// putMark 单原语完成旧"processing.Contains 判定 + state.TryAdd
+	// 打标/判重"的组合簿记（默认路径合并为一次 map 读改写），
+	// 与 queueImpl.Put 同款合并原语调用；parkedSet 拦截保留在前
+	// （独立区域判定必需）。
+	switch q.idem.putMark(value) {
+	case idemPending:
+		// 元素处理中：已打挂起标记，真实重入队推迟到 Done 时完成。
+		// 挂起标记不产生立即可消费项，不唤醒等待者。
 		q.lock.Unlock()
-	} else {
-		if !q.state.TryAdd(value) {
-			q.lock.Unlock()
-			return ErrElementAlreadyExist
-		}
+	case idemDuplicate:
+		q.lock.Unlock()
+		return ErrElementAlreadyExist
+	default: // idemAdded
 		last := q.getNodeLocked()
 		last.Value = value
 		q.list.Push(last)

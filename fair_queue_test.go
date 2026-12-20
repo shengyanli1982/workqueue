@@ -2,6 +2,7 @@ package workqueue
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+
+	lst "github.com/shengyanli1982/workqueue/v2/internal/container/list"
 )
 
 // fairTestKeyFunc 测试用 keyFunc：值形如 "key:seq"，取 ':' 前缀作为 lane key。
@@ -538,4 +541,216 @@ func TestFairQueueImpl_Concurrent(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 0, q.Len())
+}
+
+// TestFairQueueImpl_PutDirectHashZeroAllocs 默认 keyFunc 下常见基本类型的
+// Put lane 路由必须零分配：默认 keyFunc（defaultRetryKeyFunc）在队列锁内把值
+// 字符串化（strconv/fmt + 堆分配）后 FNV 哈希，key 用后即弃——分配纯属浪费。
+// 值用常量：接口装箱经静态数据完成不引入分配，隔离出 lane 路由路径自身的分配。
+func TestFairQueueImpl_PutDirectHashZeroAllocs(t *testing.T) {
+	q := NewFairQueue(nil)
+	defer q.Shutdown()
+
+	values := []any{
+		int(7), int8(-3), int16(300), int32(123456), int64(-9876543210),
+		uint(9), uint8(200), uint16(65000), uint32(4000000000), uint64(18000000000000000000),
+		float32(1.5), float64(2.718281828),
+		true, "steady-key",
+	}
+
+	for _, v := range values {
+		t.Run(fmt.Sprintf("%T", v), func(t *testing.T) {
+			// 预热：填充 freelist 与活跃环容量，进入稳态（队列深度 0↔1 震荡）。
+			for i := 0; i < 64; i++ {
+				_ = q.Put(v)
+				_, _ = q.Get()
+			}
+
+			allocs := testing.AllocsPerRun(200, func() {
+				_ = q.Put(v)
+				_, _ = q.Get()
+			})
+			assert.Zero(t, allocs, "default keyFunc + %T: Put lane routing must be allocation-free", v)
+		})
+	}
+}
+
+// TestFairQueueImpl_SameValueStableLane 相同值在同一队列实例生命周期内始终
+// 映射同一 lane：3 轮交错入队（含 keyFunc 回退类型穿插），同值的全部副本
+// 必须落在同一 lane（白盒核对 lanes 内容），直哈快路径与 keyFunc 字符串
+// 回退路径均受此约束。
+func TestFairQueueImpl_SameValueStableLane(t *testing.T) {
+	values := []any{
+		int(42), int64(-7), uint16(60000), float64(3.25), true, "stable-key",
+		struct{ Tag string }{Tag: "fallback"}, // 未直哈覆盖类型：走 keyFunc 回退路径
+	}
+
+	q := NewFairQueue(nil).(*queueImpl)
+	defer q.Shutdown()
+	fl := q.list.(*wrapFairList)
+
+	for round := 0; round < 3; round++ {
+		for _, v := range values {
+			assert.NoError(t, q.Put(v))
+		}
+	}
+
+	laneOf := make(map[any]int, len(values))
+	var conflicts []string
+	for lane := range fl.lanes {
+		fl.lanes[lane].Range(func(node *lst.Node) bool {
+			if prev, ok := laneOf[node.Value]; ok && prev != lane {
+				conflicts = append(conflicts, fmt.Sprintf("%T(%v) found in lane %d and lane %d",
+					node.Value, node.Value, prev, lane))
+			}
+			laneOf[node.Value] = lane
+			return true
+		})
+	}
+	assert.Empty(t, conflicts, "same value must always route to the same lane within a queue instance")
+
+	// 路由稳定性不得破坏入队/出队完整性：全量消费、不丢不重。
+	drained := 0
+	for {
+		_, err := q.Get()
+		if err != nil {
+			assert.ErrorIs(t, err, ErrQueueIsEmpty)
+			break
+		}
+		drained++
+	}
+	assert.Equal(t, len(values)*3, drained, "every item must be consumable exactly once")
+}
+
+// TestFairQueueImpl_CustomKeyFuncRoutingUnchanged 自定义 keyFunc 时路由必须
+// 仍由 keyFunc 输出决定（直哈快路径不得劫持基本类型）：string 值也必须按
+// fairTestKeyFunc 提取的 key 经 fairLane 定位 lane，与修复前行为一致。
+func TestFairQueueImpl_CustomKeyFuncRoutingUnchanged(t *testing.T) {
+	q := NewFairQueue(NewFairQueueConfig().WithKeyFunc(fairTestKeyFunc)).(*queueImpl)
+	defer q.Shutdown()
+	fl := q.list.(*wrapFairList)
+	lanes := len(fl.lanes)
+
+	assert.NoError(t, q.Put("alpha:1"))
+	assert.NoError(t, q.Put("alpha:2"))
+	assert.NoError(t, q.Put("beta:1"))
+
+	laneA, laneB := fairLane("alpha", lanes), fairLane("beta", lanes)
+	assert.Equal(t, int64(2), fl.lanes[laneA].Len(),
+		"same-key items must route by keyFunc output ('alpha') into fairLane('alpha')")
+	assert.Equal(t, int64(1), fl.lanes[laneB].Len(),
+		"item must route by keyFunc output ('beta') into fairLane('beta')")
+	assert.Equal(t, "alpha:1", fl.lanes[laneA].Front().Value, "same-key items must be FIFO within the lane")
+}
+
+// TestFairQueueImpl_DefaultKeyFuncFallbackComplexValue 默认 keyFunc 下未直哈
+// 覆盖的类型回退 keyFunc 字符串路径（fmt.Sprintf 反射格式化）：正常入队/消费，
+// 同值恒同 lane——回退路径行为与修复前一致（契约不变）。
+func TestFairQueueImpl_DefaultKeyFuncFallbackComplexValue(t *testing.T) {
+	type fairPoint struct{ X, Y int }
+
+	q := NewFairQueue(nil).(*queueImpl)
+	defer q.Shutdown()
+	fl := q.list.(*wrapFairList)
+
+	assert.NoError(t, q.Put(fairPoint{1, 2}))
+	assert.NoError(t, q.Put(fairPoint{1, 2}))
+	assert.NoError(t, q.Put(fairPoint{3, 4}))
+	assert.Equal(t, 3, q.Len())
+
+	laneOf := make(map[fairPoint][]int)
+	for lane := range fl.lanes {
+		fl.lanes[lane].Range(func(node *lst.Node) bool {
+			if p, ok := node.Value.(fairPoint); ok {
+				laneOf[p] = append(laneOf[p], lane)
+			}
+			return true
+		})
+	}
+	same := laneOf[fairPoint{1, 2}]
+	assert.Len(t, same, 2, "both equal struct items must be routed into lanes")
+	if len(same) == 2 {
+		assert.Equal(t, same[0], same[1], "equal struct values must share one lane via keyFunc fallback")
+	}
+	assert.Len(t, laneOf[fairPoint{3, 4}], 1)
+
+	v, err := q.Get()
+	assert.NoError(t, err)
+	assert.Equal(t, fairPoint{1, 2}, v, "first served item must be the first inserted equal value")
+}
+
+// TestFairValueLane_DeterministicAndInRange 直哈函数的确定性与值域：
+// 同值重复调用结果恒定，结果始终落在 [0, lanes)；lanes 为 2 的幂时掩码定位。
+func TestFairValueLane_DeterministicAndInRange(t *testing.T) {
+	values := []any{
+		int(7), int8(-3), int16(300), int32(123456), int64(-9876543210),
+		uint(9), uint8(200), uint16(65000), uint32(4000000000), uint64(18000000000000000000),
+		float32(1.5), float64(2.718281828),
+		true, false, "some-key", "",
+	}
+
+	for _, lanes := range []int{1, 2, 8, 64, 1024} {
+		for _, v := range values {
+			l1, ok1 := fairValueLane(v, lanes)
+			l2, ok2 := fairValueLane(v, lanes)
+			assert.True(t, ok1, "%T must take the direct-hash path", v)
+			assert.True(t, ok2, "%T must take the direct-hash path", v)
+			assert.Equal(t, l1, l2, "same %T value must hash to the same lane", v)
+			assert.GreaterOrEqual(t, l1, 0, "lane must be non-negative")
+			assert.Less(t, l1, lanes, "lane must stay in [0, lanes)")
+		}
+	}
+}
+
+// TestFairValueLane_FallbackForUncoveredTypes 未覆盖类型返回 ok=false，
+// 由 Push 回退 keyFunc 字符串路径（nil 走 default 分支同样回退，
+// defaultRetryKeyFunc(nil) 返回空串零分配）。
+func TestFairValueLane_FallbackForUncoveredTypes(t *testing.T) {
+	values := []any{
+		nil,
+		struct{ X int }{1},
+		&struct{ X int }{1},
+		[]int{1, 2, 3},
+		map[string]int{"a": 1},
+		complex64(1 + 2i),
+		complex128(3 + 4i),
+		time.Second,
+	}
+
+	for _, v := range values {
+		_, ok := fairValueLane(v, 64)
+		assert.False(t, ok, "%T must fall back to the keyFunc string path", v)
+	}
+}
+
+// TestFairValueLane_DistributionNoDegeneration 分布健康度：65536 个互异值
+// 散入 64 lane，任一 lane 命中数不得低于均匀期望的一半（防退化分布）。
+// 直哈为确定性函数，断言非 flaky；实证 mix64（int）与 FNV（string）最低
+// lane 命中均 ≥ 均匀期望的 0.92，阈值 0.5 留足余量。
+func TestFairValueLane_DistributionNoDegeneration(t *testing.T) {
+	const lanes = 64
+	const n = 1 << 16
+	const floor = n / lanes / 2
+
+	counts := make([]int, lanes)
+	for i := 0; i < n; i++ {
+		lane, ok := fairValueLane(i, lanes)
+		assert.True(t, ok)
+		counts[lane]++
+	}
+	for lane, c := range counts {
+		assert.GreaterOrEqual(t, c, floor, "int direct hash: lane %d degenerate (%d hits < %d)", lane, c, floor)
+	}
+
+	for i := range counts {
+		counts[i] = 0
+	}
+	for i := 0; i < n; i++ {
+		lane, ok := fairValueLane("k-"+strconv.Itoa(i), lanes)
+		assert.True(t, ok)
+		counts[lane]++
+	}
+	for lane, c := range counts {
+		assert.GreaterOrEqual(t, c, floor, "string FNV: lane %d degenerate (%d hits < %d)", lane, c, floor)
+	}
 }

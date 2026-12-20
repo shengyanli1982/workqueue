@@ -1,6 +1,9 @@
 package workqueue
 
 import (
+	"math"
+	"reflect"
+
 	lst "github.com/shengyanli1982/workqueue/v2/internal/container/list"
 )
 
@@ -21,6 +24,74 @@ func fairLane(key string, lanes int) int {
 	return int(h & uint64(lanes-1))
 }
 
+// mix64 将 64 位输入混合为分布均匀的哈希值（splitmix64 终结器：两轮奇数乘
+// 加三轮异或右移，雪崩特性保证低位掩码取 lane 不出现退化分布）。
+// 服务 fairValueLane 的固定宽度数值直哈，与 fairLane 的字符串 FNV 并存。
+func mix64(x uint64) uint64 {
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	return x
+}
+
+// fairValueLane 默认 keyFunc 的直哈快路径：对常见基本类型免字符串化直接哈希
+// 定位 lane——整型/uintptr 取位模式经 mix64，浮点取 IEEE 位模式经 mix64，
+// bool 以 0/1 经 mix64，string 复用 fairLane 的 FNV-1a，全程零分配零格式化。
+// 直哈结果与字符串化 FNV 无一致性要求（key 用后即弃），仅保证同值恒同 lane
+// 且分布均匀；类型未覆盖时返回 ok=false，由调用方回退 keyFunc 字符串路径
+// （路由契约不变）。
+func fairValueLane(value any, lanes int) (lane int, ok bool) {
+	var h uint64
+	switch v := value.(type) {
+	case string:
+		return fairLane(v, lanes), true
+	case int:
+		h = mix64(uint64(v))
+	case int8:
+		h = mix64(uint64(v))
+	case int16:
+		h = mix64(uint64(v))
+	case int32:
+		h = mix64(uint64(v))
+	case int64:
+		h = mix64(uint64(v))
+	case uint:
+		h = mix64(uint64(v))
+	case uint8:
+		h = mix64(uint64(v))
+	case uint16:
+		h = mix64(uint64(v))
+	case uint32:
+		h = mix64(uint64(v))
+	case uint64:
+		h = mix64(v)
+	case uintptr:
+		h = mix64(uint64(v))
+	case float32:
+		h = mix64(uint64(math.Float32bits(v)))
+	case float64:
+		h = mix64(math.Float64bits(v))
+	case bool:
+		if v {
+			h = mix64(1)
+		} else {
+			h = mix64(0)
+		}
+	default:
+		return 0, false
+	}
+	return int(h & uint64(lanes-1)), true
+}
+
+// isDefaultKeyFunc 判定 keyFunc 是否为 defaultRetryKeyFunc 的同一函数值。
+// Go 函数值仅可与 nil 比较，故经 reflect 比较代码指针；仅在容器构造期调用
+// 一次，不进入 Push 热路径。
+func isDefaultKeyFunc(fn FairKeyFunc) bool {
+	return fn != nil && reflect.ValueOf(fn).Pointer() == reflect.ValueOf(defaultRetryKeyFunc).Pointer()
+}
+
 // wrapFairList 公平调度容器，实现 container 接口（放置本文件的先例为 circularList）。
 // lanes 为固定数量（2 的幂）的 FIFO 子链表，元素按 key 哈希落入 lane：
 // 同 lane 内 FIFO，Pop 跨 lane 轮询（round-robin），单一 key 洪泛无法独占出队带宽。
@@ -29,7 +100,8 @@ func fairLane(key string, lanes int) int {
 // active[cursor] 恒为非空 lane。
 // 与 queueImpl 共用一把锁，所有方法在持锁临界区内被串行调用，无需额外同步。
 // keyFunc 在锁内执行（Push 位于 Put/Done 重入队的临界区内），契约见 FairKeyFunc；
-// 默认 keyFunc 对非基本类型值走 fmt.Sprintf("%T:%#v") 反射格式化，
+// 默认 keyFunc 时常见基本类型经直哈快路径定位 lane（零分配零格式化，见
+// fairValueLane），未覆盖类型仍走 fmt.Sprintf("%T:%#v") 反射格式化，
 // 复杂值高并发场景必须自定义（警示见 FairKeyFunc/NewFairQueue）。
 type wrapFairList struct {
 	lanes   []*lst.List
@@ -37,6 +109,7 @@ type wrapFairList struct {
 	cursor  int   // 环中下一个服务位置
 	total   int64
 	keyFunc FairKeyFunc
+	fastKey bool // keyFunc 为默认实现：常见基本类型走 fairValueLane 直哈快路径
 }
 
 // newWrapFairList 创建公平调度容器，lanes 由配置校验保证为正的 2 的幂。
@@ -48,6 +121,7 @@ func newWrapFairList(keyFunc FairKeyFunc, lanes int) *wrapFairList {
 	return &wrapFairList{
 		lanes:   lists,
 		keyFunc: keyFunc,
+		fastKey: isDefaultKeyFunc(keyFunc),
 	}
 }
 
@@ -56,7 +130,15 @@ func newWrapFairList(keyFunc FairKeyFunc, lanes int) *wrapFairList {
 func (f *wrapFairList) Push(value any) {
 	node := value.(*lst.Node)
 
-	lane := fairLane(f.keyFunc(node.Value), len(f.lanes))
+	// 默认 keyFunc 且值为常见基本类型：直哈定位 lane（锁内零分配零格式化）；
+	// 自定义 keyFunc 或类型未覆盖时回退 keyFunc 字符串路径（路由契约不变）。
+	lane, fast := 0, false
+	if f.fastKey {
+		lane, fast = fairValueLane(node.Value, len(f.lanes))
+	}
+	if !fast {
+		lane = fairLane(f.keyFunc(node.Value), len(f.lanes))
+	}
 
 	empty := f.lanes[lane].Len() == 0
 	f.lanes[lane].PushBack(node)
@@ -146,9 +228,10 @@ func (f *wrapFairList) Cleanup() {
 // 幂等簿记、阻塞消费与优雅关停能力全量继承（WithValueIdempotent 正常支持）。
 // 回调复用 QueueCallback，无独立扩展。
 //
-// 警示：keyFunc 在队列锁内执行（Put/Done 重入队临界区）。默认 keyFunc 仅对
-// string/int/int64/uint64/bool 有特化快路径，非基本类型值（struct/指针/slice
-// 等）一律走 fmt.Sprintf("%T:%#v") 反射格式化，显著放大临界区；此类值必须
+// 警示：keyFunc 在队列锁内执行（Put/Done 重入队临界区）。默认 keyFunc 下
+// 常见基本类型（整型/浮点/bool/string）经直哈快路径零分配定位 lane（见
+// fairValueLane）；其余类型（struct/指针/slice 等）仍走
+// fmt.Sprintf("%T:%#v") 反射格式化，显著放大临界区，此类值必须
 // 经 WithKeyFunc 自定义廉价实现，禁止在高并发热路径使用默认配置
 // （契约与详细警示见 FairKeyFunc）。
 func NewFairQueue(config *FairQueueConfig) FairQueue {

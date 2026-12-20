@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shengyanli1982/workqueue/v2/internal/container/set"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -230,6 +231,61 @@ func TestParkingLotQueueImpl_PendingMarkerInteraction(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "a", v)
 	q.Done(v)
+}
+
+// TestParkingLotQueueImpl_Idempotent_PutDuplicateInState 特征测试：钉住 Put 幂等
+// 分支的 state 判重行为（在队同值二次 Put → ErrElementAlreadyExist，不重复入队），
+// fast（默认 FlagSet 单 map）与 compat（WithSetCreator 双 Set）两种簿记后端一致。
+// Put 幂等分支改用 idem.putMark 合并原语前后，本行为必须逐字节不变。
+func TestParkingLotQueueImpl_Idempotent_PutDuplicateInState(t *testing.T) {
+	newQueue := func(t *testing.T, configure func(*ParkingLotQueueConfig)) *parkingLotQueueImpl {
+		t.Helper()
+		config := NewParkingLotQueueConfig()
+		config.WithValueIdempotent()
+		configure(config)
+		q := NewParkingLotQueue(config)
+		t.Cleanup(q.Shutdown)
+		return q.(*parkingLotQueueImpl)
+	}
+
+	assertDuplicateSemantics := func(t *testing.T, q *parkingLotQueueImpl) {
+		t.Helper()
+
+		assert.NoError(t, q.Put("dup"))
+		assert.ErrorIs(t, q.Put("dup"), ErrElementAlreadyExist,
+			"second Put of an in-state value must be rejected as duplicate")
+		assert.Equal(t, 1, q.Len(), "rejected duplicate must not enqueue a second copy")
+		assert.Equal(t, []any{"dup"}, q.Values())
+
+		// 消费移入 processing 后同值 Put 打挂起标记（不报错、不入队）。
+		v, err := q.Get()
+		assert.NoError(t, err)
+		assert.Equal(t, "dup", v)
+		assert.NoError(t, q.Put("dup"), "Put while processing must be accepted as a pending mark")
+		assert.Equal(t, 0, q.Len(), "pending mark must not enter the list before Done")
+
+		// Done 重入队后恢复可消费；再次消费完毕后同值 Put 恢复正常（簿记闭环）。
+		q.Done(v)
+		assert.Equal(t, 1, q.Len(), "Done must requeue the pending element")
+		v, err = q.Get()
+		assert.NoError(t, err)
+		assert.Equal(t, "dup", v)
+		q.Done(v)
+		assert.NoError(t, q.Put("dup"), "Put after full cleanup must succeed again")
+		assert.Equal(t, 1, q.Len())
+	}
+
+	t.Run("FastBookkeeping", func(t *testing.T) {
+		q := newQueue(t, func(*ParkingLotQueueConfig) {})
+		assertDuplicateSemantics(t, q)
+	})
+
+	t.Run("CompatBookkeeping", func(t *testing.T) {
+		q := newQueue(t, func(c *ParkingLotQueueConfig) {
+			c.QueueConfig.WithSetCreator(func() Set { return set.New() })
+		})
+		assertDuplicateSemantics(t, q)
+	})
 }
 
 // TestParkingLotQueueImpl_NonIdempotentBestEffort 非幂等 best-effort 语义

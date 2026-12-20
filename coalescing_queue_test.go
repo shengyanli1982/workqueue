@@ -111,10 +111,9 @@ func TestCoalescingQueueImpl_PutAfterGetCreatesNewElement(t *testing.T) {
 		q.Done(v)
 	}
 
-	// 白盒核对：消费完毕后双向索引均为空。
+	// 白盒核对：消费完毕后 key 索引为空（单 map 结构）。
 	impl := q.(*coalescingQueueImpl)
-	assert.Empty(t, impl.index, "forward index must be empty after full consumption")
-	assert.Empty(t, impl.rev, "reverse index must be empty after full consumption")
+	assert.Empty(t, impl.index, "key index must be empty after full consumption")
 }
 
 // TestCoalescingQueueImpl_Callbacks OnCoalesce 携带被替换旧值与最新值；
@@ -241,7 +240,7 @@ func TestCoalescingQueueImpl_GetWithContext(t *testing.T) {
 	})
 }
 
-// TestCoalescingQueueImpl_ShutdownClearsIndex Shutdown 后双向索引清空
+// TestCoalescingQueueImpl_ShutdownClearsIndex Shutdown 后 key 索引清空
 // （防 closeNow 清容器后残留幽灵引用），再 Put 返回 ErrQueueIsClosed。
 func TestCoalescingQueueImpl_ShutdownClearsIndex(t *testing.T) {
 	q := NewCoalescingQueue(NewCoalescingQueueConfig().WithKeyFunc(coalescingTestKeyFunc))
@@ -254,10 +253,9 @@ func TestCoalescingQueueImpl_ShutdownClearsIndex(t *testing.T) {
 
 	impl := q.(*coalescingQueueImpl)
 	impl.lock.Lock()
-	indexLen, revLen := len(impl.index), len(impl.rev)
+	indexLen := len(impl.index)
 	impl.lock.Unlock()
-	assert.Zero(t, indexLen, "Shutdown must clear the forward index (no ghost references)")
-	assert.Zero(t, revLen, "Shutdown must clear the reverse index")
+	assert.Zero(t, indexLen, "Shutdown must clear the key index (no ghost references)")
 
 	assert.True(t, q.IsClosed())
 	assert.ErrorIs(t, q.Put("a:2"), ErrQueueIsClosed)
@@ -293,10 +291,9 @@ func TestCoalescingQueueImpl_ShutdownWithDrainClearsIndex(t *testing.T) {
 
 	impl := q.(*coalescingQueueImpl)
 	impl.lock.Lock()
-	indexLen, revLen := len(impl.index), len(impl.rev)
+	indexLen := len(impl.index)
 	impl.lock.Unlock()
 	assert.Zero(t, indexLen)
-	assert.Zero(t, revLen)
 
 	assert.ErrorIs(t, q.Put("a:2"), ErrQueueIsClosed)
 }
@@ -494,10 +491,66 @@ func TestCoalescingQueueImpl_ConcurrentCoalescingStorm(t *testing.T) {
 
 	impl := q.(*coalescingQueueImpl)
 	impl.lock.Lock()
-	indexLen, revLen := len(impl.index), len(impl.rev)
+	indexLen := len(impl.index)
 	impl.lock.Unlock()
 	assert.Zero(t, indexLen)
-	assert.Zero(t, revLen)
+}
+
+// TestCoalescingQueueImpl_RangeSeesCoalescedValues 特征测试（单 map 重构安全网）：
+// Range 的用户值语义——fn 收到用户原始 val（内部结构不得泄漏），折叠后观察到
+// latest-wins 值且按入队顺序遍历；fn 返回 false 提前终止；nil fn 安全 no-op
+// （契约同 queueImpl.Range）。
+func TestCoalescingQueueImpl_RangeSeesCoalescedValues(t *testing.T) {
+	q := NewCoalescingQueue(NewCoalescingQueueConfig().WithKeyFunc(coalescingTestKeyFunc))
+	defer q.Shutdown()
+
+	assert.NoError(t, q.Put("a:1"))
+	assert.NoError(t, q.Put("b:1"))
+	assert.NoError(t, q.Put("a:2")) // 折叠：a 原位换值为 a:2
+
+	var seen []any
+	q.Range(func(v any) bool {
+		s, ok := v.(string)
+		if !ok {
+			t.Errorf("Range must yield the user's original value, got %T", v)
+			return false
+		}
+		seen = append(seen, s)
+		return true
+	})
+	assert.Equal(t, []any{"a:2", "b:1"}, seen, "Range must observe latest-wins values in queue order")
+
+	count := 0
+	q.Range(func(v any) bool {
+		count++
+		return false
+	})
+	assert.Equal(t, 1, count, "Range must stop when fn returns false")
+
+	assert.NotPanics(t, func() { q.Range(nil) }, "nil fn must be a safe no-op")
+}
+
+// TestCoalescingQueueImpl_GetAndValuesExposeUserValueType 特征测试（单 map 重构
+// 安全网）：Get 与 Values 必须暴露用户原始 val 的原始类型（显式类型断言钉住，
+// 防止内部包装结构泄漏到公开 API）。
+func TestCoalescingQueueImpl_GetAndValuesExposeUserValueType(t *testing.T) {
+	q := NewCoalescingQueue(NewCoalescingQueueConfig().WithKeyFunc(coalescingTestKeyFunc))
+	defer q.Shutdown()
+
+	assert.NoError(t, q.Put("a:1"))
+	assert.NoError(t, q.Put("a:2")) // 折叠
+	assert.NoError(t, q.Put("b:1"))
+
+	for _, item := range q.Values() {
+		_, ok := item.(string)
+		assert.True(t, ok, "Values must expose the user's original value type, got %T", item)
+	}
+
+	v, err := q.Get()
+	assert.NoError(t, err)
+	s, ok := v.(string)
+	assert.True(t, ok, "Get must return the user's original value type, got %T", v)
+	assert.Equal(t, "a:2", s)
 }
 
 // TestCoalescingQueueImpl_NilConfigCoalesceNoPanic P1 回归：NewCoalescingQueue(nil)
