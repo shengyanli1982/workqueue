@@ -6,12 +6,12 @@ var setValue = struct{}{}
 type setKind uint8
 
 const (
-	kindNone setKind = iota // 空集合，所有 map 为 nil
-	kindString              // 元素全为 string
-	kindInt                 // 元素全为 int
-	kindInt64               // 元素全为 int64
-	kindUint64              // 元素全为 uint64
-	kindAny                 // 通用路径：混合类型退化后的终态
+	kindNone   setKind = iota // 空集合，所有 map 为 nil
+	kindString                // 元素全为 string
+	kindInt                   // 元素全为 int
+	kindInt64                 // 元素全为 int64
+	kindUint64                // 元素全为 uint64
+	kindAny                   // 通用路径：混合类型退化后的终态
 )
 
 // Set 是基于 map 的类型特化集合。首次写入时探测元素类型，string/int/int64/uint64

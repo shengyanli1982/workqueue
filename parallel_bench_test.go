@@ -61,6 +61,16 @@ func parallelRateLimitingQueuePutGet(b *testing.B, q RateLimitingQueue) {
 	})
 }
 
+// BenchmarkQueue_PutGet_Parallel 测量基础队列 Put→Get 并发吞吐。
+func BenchmarkQueue_PutGet_Parallel(b *testing.B) {
+	q := NewQueue(nil)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	parallelQueuePutGet(b, q)
+}
+
 // BenchmarkDelayingQueue_PutGet_Parallel 测量延迟队列 PutWithDelay(0)→Get 并发吞吐。
 func BenchmarkDelayingQueue_PutGet_Parallel(b *testing.B) {
 	q := NewDelayingQueue(nil)

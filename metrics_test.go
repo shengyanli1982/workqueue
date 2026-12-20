@@ -33,6 +33,11 @@ func TestMetricsRecorder_Counting(t *testing.T) {
 	rec.OnRequeueDead(&DeadLetter{}, nil)
 	rec.OnNack("v1", errors.New("nack"))
 	rec.OnSchedule("v1", time.Now().UnixMilli())
+	rec.OnCoalesce("old", "new")
+	rec.OnPark("v1")
+	rec.OnUnpark("v1")
+	rec.OnBatch([]any{"v1", "v2"}, "size")
+	rec.OnDiscard([]any{"v3"})
 
 	s := rec.Snapshot()
 	assert.EqualValues(t, 2, s.Adds)
@@ -42,6 +47,11 @@ func TestMetricsRecorder_Counting(t *testing.T) {
 	assert.EqualValues(t, 1, s.RetryExhausteds)
 	assert.EqualValues(t, 1, s.PullErrors)
 	assert.EqualValues(t, 1, s.ScheduleErrors)
+	assert.EqualValues(t, 1, s.Coalesces)
+	assert.EqualValues(t, 1, s.Parks)
+	assert.EqualValues(t, 1, s.Unparks)
+	assert.EqualValues(t, 1, s.Batches)
+	assert.EqualValues(t, 1, s.Discards)
 	assert.EqualValues(t, 0, s.Unfinished, "Unfinished must equal Gets-Dones")
 
 	// 再来一次 Get 且不再 Done：Unfinished 应增长为 1。
@@ -66,6 +76,12 @@ func TestMetricsRecorder_HotPath_ZeroAlloc(t *testing.T) {
 	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnRetryExhausted(value, 3, reason) }), "OnRetryExhausted must be zero-alloc")
 	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnPullError(value, reason) }), "OnPullError must be zero-alloc")
 	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnScheduleError(value, reason) }), "OnScheduleError must be zero-alloc")
+	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnCoalesce(value, value) }), "OnCoalesce must be zero-alloc")
+	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnPark(value) }), "OnPark must be zero-alloc")
+	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnUnpark(value) }), "OnUnpark must be zero-alloc")
+	batch := []any{value}
+	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnBatch(batch, "size") }), "OnBatch must be zero-alloc")
+	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.OnDiscard(batch) }), "OnDiscard must be zero-alloc")
 	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.Snapshot() }), "Snapshot must be zero-alloc")
 }
 
@@ -166,4 +182,94 @@ func TestMetricsRecorder_NonIdempotentQueueIntegration(t *testing.T) {
 	s = rec.Snapshot()
 	assert.EqualValues(t, 2, s.Dones)
 	assert.EqualValues(t, 0, s.Unfinished, "all Gets Done'd")
+}
+
+// TestMetricsRecorder_CoalescingQueueIntegration 验证挂到合并队列后，
+// OnCoalesce 计数正确：折叠 Put 不计入 Adds、只计入 Coalesces。
+func TestMetricsRecorder_CoalescingQueueIntegration(t *testing.T) {
+	rec := NewMetricsRecorder()
+	q := NewCoalescingQueue(
+		NewCoalescingQueueConfig().WithKeyFunc(coalescingTestKeyFunc).WithCallback(rec))
+	defer q.Shutdown()
+
+	assert.NoError(t, q.Put("a:1")) // Adds=1
+	assert.NoError(t, q.Put("a:2")) // 折叠：Coalesces=1，Adds 不变
+
+	v, err := q.Get() // Gets=1
+	assert.NoError(t, err)
+	assert.Equal(t, "a:2", v)
+	q.Done(v) // Dones=1
+
+	s := rec.Snapshot()
+	assert.EqualValues(t, 1, s.Adds, "coalesced Put must not be counted as Adds")
+	assert.EqualValues(t, 1, s.Gets)
+	assert.EqualValues(t, 1, s.Dones)
+	assert.EqualValues(t, 1, s.Coalesces)
+	assert.EqualValues(t, 0, s.Parks)
+	assert.EqualValues(t, 0, s.Unparks)
+	assert.EqualValues(t, 0, s.Unfinished)
+}
+
+// TestMetricsRecorder_ParkingLotQueueIntegration 验证挂到停车场队列后，
+// OnPark/OnUnpark 计数正确；累计语义以回调事件为准——Park 内部完成
+// Done 等价簿记但触发的是 OnPark（非 OnDone），Dones 不含停放事件。
+func TestMetricsRecorder_ParkingLotQueueIntegration(t *testing.T) {
+	rec := NewMetricsRecorder()
+	config := NewParkingLotQueueConfig().WithCallback(rec)
+	config.WithValueIdempotent()
+	q := NewParkingLotQueue(config)
+	defer q.Shutdown()
+
+	assert.NoError(t, q.Put("a")) // Adds=1
+
+	v, err := q.Get() // Gets=1
+	assert.NoError(t, err)
+
+	assert.NoError(t, q.Park(v))  // Parks=1（Dones 不变）
+	assert.True(t, q.Unpark("a")) // Unparks=1
+
+	v, err = q.Get() // Gets=2
+	assert.NoError(t, err)
+	assert.Equal(t, "a", v)
+	q.Done(v) // Dones=1
+
+	s := rec.Snapshot()
+	assert.EqualValues(t, 1, s.Adds)
+	assert.EqualValues(t, 2, s.Gets)
+	assert.EqualValues(t, 1, s.Dones, "Park fires OnPark, not OnDone")
+	assert.EqualValues(t, 1, s.Parks)
+	assert.EqualValues(t, 1, s.Unparks)
+	assert.EqualValues(t, 1, s.Unfinished, "first Get's Done-equivalent is Park (no OnDone event)")
+}
+
+// TestMetricsRecorder_BatchingQueueIntegration 验证挂到批处理队列后，
+// OnBatch/OnDiscard 计数正确：Adds 按元素计（回调接线文档化偏差的直接收益
+// ——内层回调恒为 Nop，批投递不再二次计入 Adds）；Batches 计成功成批次数；
+// 立即关停丢弃的 pending 计入 Discards。
+func TestMetricsRecorder_BatchingQueueIntegration(t *testing.T) {
+	rec := NewMetricsRecorder()
+	q := NewBatchingQueue(NewBatchingQueueConfig().
+		WithBatchSize(2).
+		WithBatchTimeout(time.Hour). // 排除 time 触发干扰
+		WithCallback(rec))
+
+	assert.NoError(t, q.Put("a")) // Adds=1
+	assert.NoError(t, q.Put("b")) // Adds=2，size 触发成批 → Batches=1
+
+	v, err := q.Get() // Gets=1（值域为批）
+	assert.NoError(t, err)
+	assert.Equal(t, []any{"a", "b"}, v)
+	q.Done(v) // Dones=1
+
+	assert.NoError(t, q.Put("c")) // Adds=3，滞留 pending
+	q.Shutdown()                  // 丢弃 pending → Discards=1
+
+	s := rec.Snapshot()
+	assert.EqualValues(t, 3, s.Adds, "OnPut fires per element; batch delivery must not double-count")
+	assert.EqualValues(t, 1, s.Gets)
+	assert.EqualValues(t, 1, s.Dones)
+	assert.EqualValues(t, 1, s.Batches)
+	assert.EqualValues(t, 1, s.Discards)
+	assert.EqualValues(t, 0, s.Unfinished)
+	assert.EqualValues(t, 1, q.(interface{ DiscardedPending() int64 }).DiscardedPending())
 }
