@@ -16,7 +16,10 @@ type NewSetFunc = func() Set
 var defaultNewSetFunc = func() Set { return set.NewWithCapacity(64) }
 
 // defaultRetryKeyFunc 默认重试 key 生成函数，以 "类型:值" 格式生成稳定唯一键。
-// 常见类型走特化快路径，其余回退 fmt.Sprintf。
+// 常见类型（string/int/int64/uint64/bool）走特化快路径，其余回退
+// fmt.Sprintf("%T:%#v") 反射格式化（伴随堆分配，嵌套结构代价更高）。
+// FairQueue 复用本函数且 keyFunc 在队列锁内执行：入队值为非基本类型时
+// 必须自定义 keyFunc，禁止在高并发热路径依赖本回退路径（警示见 FairKeyFunc）。
 var defaultRetryKeyFunc = func(value any) string {
 	if value == nil {
 		return ""
@@ -58,6 +61,7 @@ type QueueConfig struct {
 	callback      QueueCallback
 	idempotent    bool
 	setCreator    NewSetFunc
+	customSet     bool // 经 WithSetCreator 注入自定义集合：幂等簿记走双 Set 兼容路径
 	drainTracking bool // 非幂等模式下启用 in-flight 计数，供 drain 判定使用
 }
 
@@ -84,9 +88,11 @@ func (c *QueueConfig) WithValueIdempotent() *QueueConfig {
 	return c
 }
 
-// WithSetCreator 设置幂等集合构造器。
+// WithSetCreator 设置幂等集合构造器。注入后幂等簿记使用调用方 Set 实现的
+// 双集合路径（含其迭代顺序等全部语义）；不注入时默认走内部单 map 快速路径。
 func (c *QueueConfig) WithSetCreator(fn NewSetFunc) *QueueConfig {
 	c.setCreator = fn
+	c.customSet = true
 
 	return c
 }
@@ -107,6 +113,7 @@ func isQueueConfigEffective(c *QueueConfig) *QueueConfig {
 
 		if c.setCreator == nil {
 			c.setCreator = defaultNewSetFunc
+			c.customSet = false // nil 回落默认构造器，恢复单 map 快速路径
 		}
 	} else {
 		c = NewQueueConfig()
@@ -535,6 +542,9 @@ type FairQueueConfig struct {
 }
 
 // NewFairQueueConfig 返回带默认值的公平队列配置。
+// 默认 keyFunc 为 defaultRetryKeyFunc：仅 string/int/int64/uint64/bool 有
+// 特化快路径，其余类型在队列锁内走 fmt.Sprintf("%T:%#v") 反射格式化；
+// 入队值为非基本类型时必须经 WithKeyFunc 自定义（警示见 FairKeyFunc）。
 func NewFairQueueConfig() *FairQueueConfig {
 	return &FairQueueConfig{
 		QueueConfig: *NewQueueConfig(),
@@ -544,7 +554,8 @@ func NewFairQueueConfig() *FairQueueConfig {
 }
 
 // WithKeyFunc 设置公平队列 key 生成函数。
-// keyFunc 在队列锁内执行，契约见 FairKeyFunc。
+// keyFunc 在队列锁内执行，契约见 FairKeyFunc；入队值为非基本类型时必须
+// 自定义（默认实现对其走反射格式化，禁止高并发热路径使用）。
 func (c *FairQueueConfig) WithKeyFunc(fn FairKeyFunc) *FairQueueConfig {
 	c.keyFunc = fn
 	return c

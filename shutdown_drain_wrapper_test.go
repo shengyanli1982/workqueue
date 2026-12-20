@@ -206,7 +206,7 @@ func TestDelayingQueue_ShutdownWithDrain_ConcurrentShutdown(t *testing.T) {
 
 // TestTimerQueue_ShutdownWithDrain_ZeroLoss_DiscardFuture 覆盖定时队列 drain 编排：
 // drain 等待期间到期的调度项被搬运并消费，未到期项在最终关闭时丢弃
-// （TimerQueue 无丢弃计数器，契约见 ShutdownWithDrain 文档）。
+// （丢弃计数经 DiscardedScheduled 读取，契约见 ShutdownWithDrain 文档）。
 func TestTimerQueue_ShutdownWithDrain_ZeroLoss_DiscardFuture(t *testing.T) {
 	cfg := NewTimerQueueConfig()
 	cfg.WithDrainTracking()

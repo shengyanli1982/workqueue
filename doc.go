@@ -30,6 +30,18 @@
 //     折叠原位换值与全值去重失同步/批值 []any 不可比较），
 //     构造时 panic 拒绝该配置（fail-fast）
 //   - 优雅关停：所有队列均支持 Shutdown 立即关停与 ShutdownWithDrain 等待在途项处理完毕
+//   - drain 窗口正确性协议：所有 Put 路径须关闭"锁外快速检查通过后停摆、drain 置位后
+//     偷渡入容器、再被 closeNow 静默丢弃"的 TOCTOU 窗口，按结构分三族：
+//     ①锁内 draining 复查（queueImpl/deque/coalescing/parking_lot/priority，
+//     容器即锁内结构，一次 atomic load，plain 路径 <3%）；
+//     ②inTransit 计数协议（timer/delaying/leased 直通路径，持锁跨 inner.Put 会使
+//     用户回调持锁触发、违反回调锁纪律，故以 SC 原子 Dekker 式增计数→复查→减计数，
+//     直通路径串行 +8~14ns/op：DelayingQueue_PutAndGet +29~35%、
+//     TimerQueue_PutAtGet +15.2%、12 worker 并行 +13~28%，因 inTransit 单缓存线竞争）；
+//     ③内层 draining 置位复用（bounded/DLQ，无路径依赖 drain 期间 inner.Put 成功，
+//     置位无副作用）。该成本是消除"排空窗口 Put 静默丢数据"（违反
+//     ShutdownWithDrain/DrainingQueue 契约）的正确性对价，经评估接受；勿以合并原子字/
+//     分片计数收回（收益 3-6ns，并发协议风险不对称），该开销不是性能退化。
 //   - 阻塞消费：通过 GetWithContext 或 BoundedBlockingQueue 实现生产者-消费者模型的自然阻塞
 //   - 回调驱动：每种队列类型提供对应的 Callback 接口，覆盖全生命周期事件
 //

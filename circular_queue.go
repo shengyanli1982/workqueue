@@ -6,32 +6,38 @@ import (
 
 // circularList 固定容量环形容器，实现 container 接口。
 // 环形缓冲 buf 存放 *lst.Node，head 指向最旧元素（队首），count 为当前元素数；
-// 满时 Push 逐出队首最旧元素并归还节点池，实现"覆盖最旧"语义。
-// 与 queueImpl 共用一把锁，所有方法在持锁临界区内被串行调用，无需额外同步。
+// 满时 Push 逐出队首最旧元素并经 recycle 归还节点，实现"覆盖最旧"语义。
+// 与 queueImpl 共用一把锁，所有方法在持锁临界区内被串行调用，无需额外同步；
+// recycle 由构造函数接线为 queueImpl.putNodeLocked（q.lock 保护的内嵌 freelist），
+// 逐出归还发生在 Put 的持锁临界区内，锁契约天然满足。
 type circularList struct {
 	buf      []*lst.Node
 	head     int
 	count    int
 	capacity int
-	pool     *lst.NodePool
+	recycle  func(*lst.Node)
 }
 
 // newCircularList 创建指定容量的环形容器，容量由配置校验保证为正整数。
-func newCircularList(capacity int, pool *lst.NodePool) *circularList {
+// recycle 由 NewCircularQueue 在 newQueue 之后接线（freelist 宿主须先存在）。
+func newCircularList(capacity int) *circularList {
 	return &circularList{
 		buf:      make([]*lst.Node, capacity),
 		capacity: capacity,
-		pool:     pool,
 	}
 }
 
-// Push 将节点入队到队尾；满时先逐出队首最旧节点（归还池）再放入。
+// Push 将节点入队到队尾；满时先逐出队首最旧节点（经 recycle 归还）再放入。
 func (c *circularList) Push(value any) {
 	node := value.(*lst.Node)
 
 	if c.count == c.capacity {
-		// 满：逐出最旧元素，节点归还池，head 前移。
-		c.pool.Put(c.buf[c.head])
+		// 满：逐出最旧元素，节点归还 freelist，head 前移。
+		// recycle 未接线时降级为直接丢弃交 GC（构造函数保证接线，
+		// 此守卫仅防御未来误用，丢弃语义永远安全）。
+		if c.recycle != nil {
+			c.recycle(c.buf[c.head])
+		}
 		c.buf[c.head] = nil
 		c.head = (c.head + 1) % c.capacity
 		c.count--
@@ -81,7 +87,7 @@ func (c *circularList) Len() int64 {
 }
 
 // Cleanup 清空环形容器引用，重置为空状态。节点本身不在此释放，
-// 由调用方（closeNow）先经 Range 收集再统一归还池。
+// 由调用方（closeNow）统一丢弃交 GC（丢弃论证见 queueImpl.closeNow）。
 func (c *circularList) Cleanup() {
 	for i := range c.buf {
 		c.buf[i] = nil
@@ -114,15 +120,19 @@ func NewCircularQueue(config *CircularQueueConfig) CircularQueue {
 			"RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue for idempotent semantics")
 	}
 
-	// ring 与 newQueue 共享同一节点池：Put 入队经 pool.Get，覆盖逐出与 Get 出队
-	// 经 pool.Put，节点生命周期在同一池上闭合，避免逐出节点泄漏。
-	pool := lst.NewNodePool()
-	ring := newCircularList(config.capacity, pool)
+	// ring 的逐出回收接线到 queueImpl 内嵌 freelist：Put 入队经锁内
+	// getNodeLocked 取节点，覆盖逐出经 recycle（putNodeLocked）归还，
+	// Get 出队经锁内 putNodeLocked 归还，节点生命周期在同一 freelist
+	// 上闭合，避免逐出节点泄漏。
+	ring := newCircularList(config.capacity)
 
-	return &circularQueueImpl{
-		queueImpl: newQueue(ring, pool, &config.QueueConfig),
+	impl := &circularQueueImpl{
+		queueImpl: newQueue(ring, &config.QueueConfig),
 		capacity:  int64(config.capacity),
 	}
+	ring.recycle = impl.putNodeLocked
+
+	return impl
 }
 
 // Cap 返回环形队列容量上限。返回 int64 的选型与内部 container.Len

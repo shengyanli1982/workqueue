@@ -42,19 +42,19 @@ type parkingLotQueueImpl struct {
 }
 
 // NewParkingLotQueue 创建停车场队列。复用 newQueue 与基础 queueImpl，
-// pool 共享接线镜像 doubleEndedQueueImpl：同一节点池服务主队列 container
-// 与停车场链（l 供内层 container；parked 链独立 lst.New()）。
+// 节点复用接线镜像 doubleEndedQueueImpl：queueImpl 内嵌 freelist（q.lock 保护）
+// 同时服务主队列 container 与停车场链（l 供内层 container；parked 链独立
+// lst.New()，停放节点经 Park 锁内取用、Unpark 摘链直接复用）。
 // 幂等模式完全支持：Park/Unpark 与 Put/Get/Done 协同维护单区域不变量
 // （Park 清 processing 与挂起标记、Unpark 重建 state）。
 func NewParkingLotQueue(config *ParkingLotQueueConfig) ParkingLotQueue {
 
 	config = isParkingLotQueueConfigEffective(config)
 
-	pool := lst.NewNodePool()
 	l := lst.New()
 
 	impl := &parkingLotQueueImpl{parked: lst.New()}
-	impl.queueImpl = newQueue(&wrapInternalList{List: l}, pool, &config.QueueConfig)
+	impl.queueImpl = newQueue(&wrapInternalList{List: l}, &config.QueueConfig)
 
 	if config.idempotent {
 		impl.parkedSet = config.setCreator()
@@ -83,32 +83,31 @@ func (q *parkingLotQueueImpl) Put(value any) error {
 		return ErrElementIsNil
 	}
 
-	// 锁外取节点，拒绝路径在锁外归还池，缩短临界区。
-	last := q.elementpool.Get()
-	last.Value = value
+	// 取节点移入锁内（freelist 由 q.lock 保护，镜像 queueImpl.Put），
+	// 拒绝路径零节点操作。
 	q.lock.Lock()
-	if q.closed.Load() {
+	// 锁内复查 closed/draining（镜像 queueImpl.Put；Park 的锁内复查保持仅查
+	// closed——drain 期间 Park 放行为规格决策，见 Park 注释）。
+	if q.closed.Load() || q.draining.Load() {
 		q.lock.Unlock()
-		q.elementpool.Put(last)
 		return ErrQueueIsClosed
 	}
 	if q.parkedSet.Contains(value) {
 		// 停放视同已存在：防止同一 value 在两个区域被表示。
 		q.lock.Unlock()
-		q.elementpool.Put(last)
 		return ErrElementAlreadyExist
 	}
 	if q.processing.Contains(value) {
 		// 元素处理中：打挂起标记，真实重入队推迟到 Done 时完成。
 		q.state.TryAdd(value)
 		q.lock.Unlock()
-		q.elementpool.Put(last)
 	} else {
 		if !q.state.TryAdd(value) {
 			q.lock.Unlock()
-			q.elementpool.Put(last)
 			return ErrElementAlreadyExist
 		}
+		last := q.getNodeLocked()
+		last.Value = value
 		q.list.Push(last)
 		q.notifyWaitersLocked()
 		q.lock.Unlock()
@@ -126,7 +125,8 @@ func (q *parkingLotQueueImpl) Put(value any) error {
 //
 // fast-path 仅检查 closed 不检查 draining——drain 期间 Park 放行（规格决策），
 // 停放项不参与 isDrained 判定，消费者可借此让出 drain。锁内复查 closed
-// 防止关停窗口丢失（镜像 Put）；OnPark 锁外触发。
+// 防止关停窗口丢失（镜像 Put）；取节点在锁内且位于全部拒绝检查之后
+// （freelist 由 q.lock 保护），拒绝路径零节点操作；OnPark 锁外触发。
 func (q *parkingLotQueueImpl) Park(value any) error {
 
 	if q.IsClosed() {
@@ -137,21 +137,15 @@ func (q *parkingLotQueueImpl) Park(value any) error {
 		return ErrElementIsNil
 	}
 
-	// 锁外取节点，拒绝路径在锁外归还池，缩短临界区（镜像 Put）。
-	last := q.elementpool.Get()
-	last.Value = value
-
 	q.lock.Lock()
 	if q.closed.Load() {
 		q.lock.Unlock()
-		q.elementpool.Put(last)
 		return ErrQueueIsClosed
 	}
 
 	if q.config.idempotent {
 		if !q.processing.TryRemove(value) {
 			q.lock.Unlock()
-			q.elementpool.Put(last)
 			return ErrElementNotProcessing
 		}
 		// 清除挂起标记：parked 期间同值 Put 由 parkedSet 拦截，
@@ -163,6 +157,8 @@ func (q *parkingLotQueueImpl) Park(value any) error {
 		q.decrementInFlight()
 	}
 
+	last := q.getNodeLocked()
+	last.Value = value
 	q.parked.PushBack(last)
 	q.lock.Unlock()
 
@@ -175,7 +171,7 @@ func (q *parkingLotQueueImpl) Park(value any) error {
 // Unpark 将停放元素点名搬回主队列队尾并唤醒阻塞消费者。
 // 幂等模式经 parkedSet.TryRemove 判定命中；定位节点为线性扫描
 // （beanstalkd kick-job 先例：点名操作频次低，链表遍历换取零额外索引）。
-// 摘链复用同一节点（不经池重取——NodePool.Put 会 Reset 节点）；
+// 摘链复用同一节点（不经 freelist 重取——putNodeLocked 会 Reset 节点）；
 // 幂等模式重建 state 条目后 Push 回主队列。关停后安全 no-op 返回 false；
 // drain 期间拒绝（返回 false，与 Put 的 drain 拒绝对齐）：drain 判定不感知
 // 停放区，末次 isDrained 放行后搬回的元素会被 closeNow 静默清空（既未消费
@@ -329,28 +325,19 @@ func (q *parkingLotQueueImpl) ShutdownWithDrain(ctx context.Context) error {
 	return err
 }
 
-// clearParked 关停后清空停车场：锁内收集节点并清链/清集合，锁外归还池
-// （缩短临界区，镜像 closeNow 与 delayingQueueImpl.closeNow 先例），
-// 丢弃数计入 discardedParked。closed 已置位后 Park 被拒绝，
+// clearParked 关停后清空停车场：锁内清链/清集合，节点直接丢弃交 GC 不回收
+// （论证镜像 queueImpl.closeNow 的丢弃策略：closed 已置位、Park 被拒绝，
+// 停放节点永不再复用，回收归还只会形成常驻内存），丢弃数计入 discardedParked。
 // 本方法与任何并发路径经同一把锁串行化，重复调用为安全 no-op。
 func (q *parkingLotQueueImpl) clearParked() {
 
 	q.lock.Lock()
-
-	nodes := make([]*lst.Node, 0, q.parked.Len())
-	q.parked.Range(func(node *lst.Node) bool {
-		nodes = append(nodes, node)
-		return true
-	})
+	count := q.parked.Len()
 	q.parked.Cleanup()
 	if q.config.idempotent {
 		q.parkedSet.Cleanup()
 	}
-
 	q.lock.Unlock()
 
-	for _, node := range nodes {
-		q.elementpool.Put(node) // 锁外归还池，缩短临界区
-	}
-	q.discardedParked.Add(int64(len(nodes)))
+	q.discardedParked.Add(count)
 }

@@ -2,7 +2,7 @@ package workqueue
 
 import (
 	"context"
-	"strconv"
+	"encoding/binary"
 	"sync/atomic"
 	"time"
 )
@@ -101,7 +101,11 @@ func (q *deadLetterQueueImpl) GetWithContext(ctx context.Context) (any, error) {
 	return letter, nil
 }
 
-// ShutdownWithDrain 优雅关停：置位 draining 拒绝新写入，等待内层队列 drained；
+// ShutdownWithDrain 优雅关停：置位 draining 拒绝新写入，委托内层优雅关停。
+// 内层 ShutdownWithDrain 会置位内层 draining：PutDead 直通委托的 inner.Put
+// 由其锁内 draining 复查拒绝，关闭"锁外检查通过后停摆、drain 放行至内层
+// Shutdown 窗口内偷渡入内层、被 closeNow 静默丢弃"的 TOCTOU 窗口
+// （内层修复自动覆盖委托路径，PutDead 无需追加复查）。
 // 超时或取消时强制关闭并返回 ctx.Err()。
 func (q *deadLetterQueueImpl) ShutdownWithDrain(ctx context.Context) error {
 
@@ -111,13 +115,7 @@ func (q *deadLetterQueueImpl) ShutdownWithDrain(ctx context.Context) error {
 
 	q.draining.Store(true)
 
-	inner := q.Queue.(*queueImpl)
-
-	err := waitForDrain(ctx, inner.IsClosed, inner.isDrained)
-
-	q.Queue.Shutdown()
-
-	return err
+	return q.Queue.(*queueImpl).ShutdownWithDrain(ctx)
 }
 
 // IsDraining 返回是否处于排空阶段。三态语义见 DrainingQueue 接口。
@@ -188,9 +186,15 @@ func (q *deadLetterQueueImpl) normalize(letter *DeadLetter) *DeadLetter {
 	return letter
 }
 
-// nextID 生成进程内单调递增的 base-36 ID。
+// nextID 生成进程内单调递增的不透明 ID：序号按 8 字节大端序二进制编码为
+// string——免除法转换（base-36 的 strconv 路径含硬件除法，profile 热点）、
+// 单次分配、字典序与序号一致。调用方仅应将 DeadLetter.ID 作为不透明令牌
+// 使用（唯一、非空、可作 map key），不得解析内部格式；预置 ID 的调用方
+// （如 retryQueueImpl 的 base-36 转发 ID）不受本格式影响，normalize 不覆盖。
 func (q *deadLetterQueueImpl) nextID() string {
-	return strconv.FormatUint(q.seed.Add(1), 36)
+	var raw [8]byte
+	binary.BigEndian.PutUint64(raw[:], q.seed.Add(1))
+	return string(raw[:])
 }
 
 // toDeadLetter 安全转换为 *DeadLetter：指针直接返回，值类型取地址副本，其他返回 (nil, false)。

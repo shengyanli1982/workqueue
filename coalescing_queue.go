@@ -46,7 +46,6 @@ func NewCoalescingQueue(config *CoalescingQueueConfig) CoalescingQueue {
 			"RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue for idempotent semantics")
 	}
 
-	pool := lst.NewNodePool()
 	l := lst.New()
 
 	impl := &coalescingQueueImpl{
@@ -55,17 +54,18 @@ func NewCoalescingQueue(config *CoalescingQueueConfig) CoalescingQueue {
 		index:   make(map[string]*lst.Node),
 		rev:     make(map[*lst.Node]string),
 	}
-	impl.queueImpl = newQueue(&wrapInternalList{List: l}, pool, &config.QueueConfig)
+	impl.queueImpl = newQueue(&wrapInternalList{List: l}, &config.QueueConfig)
 
 	return impl
 }
 
 // Put 将元素入队：队内已有同 key 待处理元素时折叠——原位替换为最新值
 // （latest-wins）并保持首次入队位置；否则作为新元素追加队尾并唤醒阻塞消费者。
-// 逐行镜像 queueImpl.Put 非幂等分支的锁纪律（fast-path 预判 + 锁外取节点 +
-// 锁内复查 closed）；keyFunc 是用户代码，必须锁外调用。
-// 折叠时不触发 OnPut（无新元素入队）、不重复唤醒等待者（队内既有元素入队时
-// 已唤醒过），仅锁外触发 OnCoalesce(old, new)。
+// 逐行镜像 queueImpl.Put 非幂等分支的锁纪律（fast-path 预判 + 锁内复查 closed）；
+// keyFunc 是用户代码，必须锁外调用。取节点移入锁内（freelist 由 q.lock 保护，
+// 镜像 queueImpl.Put）：折叠命中路径完全不取节点，消除旧"锁外取了又归还"的
+// 空往返。折叠时不触发 OnPut（无新元素入队）、不重复唤醒等待者（队内既有元素
+// 入队时已唤醒过），仅锁外触发 OnCoalesce(old, new)。
 func (q *coalescingQueueImpl) Put(value any) error {
 
 	if q.IsClosed() || q.draining.Load() {
@@ -76,19 +76,17 @@ func (q *coalescingQueueImpl) Put(value any) error {
 		return ErrElementIsNil
 	}
 
-	// keyFunc 与取节点均在锁外完成，拒绝路径在锁外归还池，缩短临界区。
+	// keyFunc 在锁外完成（用户代码，禁止入临界区）。
 	key := q.keyFunc(value)
-
-	last := q.elementpool.Get()
-	last.Value = value
 
 	var old any
 	coalesced := false
 
 	q.lock.Lock()
-	if q.closed.Load() {
+	// 锁内复查 closed/draining（镜像 queueImpl.Put）：与 isDrained 末次轮询
+	// 经同一把锁串行化，关闭 drain 放行至 closeNow 的偷渡窗口。
+	if q.closed.Load() || q.draining.Load() {
 		q.lock.Unlock()
-		q.elementpool.Put(last)
 		return ErrQueueIsClosed
 	}
 	if idx, ok := q.index[key]; ok {
@@ -97,6 +95,8 @@ func (q *coalescingQueueImpl) Put(value any) error {
 		idx.Value = value
 		coalesced = true
 	} else {
+		last := q.getNodeLocked()
+		last.Value = value
 		q.index[key] = last
 		q.rev[last] = key
 		q.list.PushBack(last)
@@ -105,10 +105,9 @@ func (q *coalescingQueueImpl) Put(value any) error {
 	q.lock.Unlock()
 
 	if coalesced {
-		// 新取节点未入队，锁外归还池；OnCoalesce 是用户代码，锁外触发。
-		// 嵌套层回调经 isCoalescingQueueConfigEffective 恒为同一
-		// CoalescingQueueCallback 实例，类型断言必然成功。
-		q.elementpool.Put(last)
+		// OnCoalesce 是用户代码，锁外触发。嵌套层回调经
+		// isCoalescingQueueConfigEffective 恒为同一 CoalescingQueueCallback
+		// 实例，类型断言必然成功。
 		q.config.callback.(CoalescingQueueCallback).OnCoalesce(old, value)
 		return nil
 	}
@@ -119,9 +118,9 @@ func (q *coalescingQueueImpl) Put(value any) error {
 
 // popFrontLocked 持锁弹出队首节点并清理双向 key 索引（经 rev 反查，全程无
 // 用户代码），同时完成 drainTracking 计数（镜像 popLocked 非幂等簿记；幂等
-// 分支不存在——构造期已拒绝）。索引清理必须先于节点归还池：节点复位后会被
-// 并发 Put 复用，残留 rev 条目将误删新元素的索引（幽灵索引防护）。
-// 调用方须持有 q.lock 且保证队列非空，并负责解锁后归还节点与触发回调。
+// 分支不存在——构造期已拒绝）。索引清理必须先于节点归还 freelist：节点复位后
+// 会被并发 Put 复用，残留 rev 条目将误删新元素的索引（幽灵索引防护）。
+// 调用方须持有 q.lock 且保证队列非空，并负责锁内归还节点与解锁后触发回调。
 func (q *coalescingQueueImpl) popFrontLocked() (front *lst.Node, value any) {
 
 	front = q.list.PopFront()
@@ -140,7 +139,8 @@ func (q *coalescingQueueImpl) popFrontLocked() (front *lst.Node, value any) {
 
 // Get 非阻塞弹出队首元素。镜像 queueImpl.Get 的锁纪律，唯一差异是弹出路径
 // 经 popFrontLocked 同步清理 key 索引。队列空返回 ErrQueueIsEmpty，
-// 关停返回 ErrQueueIsClosed；出锁后归还节点并触发 OnGet 回调。
+// 关停返回 ErrQueueIsClosed；锁内归还节点（索引清理之后，幽灵索引防护不变），
+// 出锁后触发 OnGet 回调。
 func (q *coalescingQueueImpl) Get() (any, error) {
 
 	if q.IsClosed() {
@@ -155,10 +155,9 @@ func (q *coalescingQueueImpl) Get() (any, error) {
 	}
 
 	front, value := q.popFrontLocked()
+	q.putNodeLocked(front)
 
 	q.lock.Unlock()
-
-	q.elementpool.Put(front)
 
 	q.config.callback.OnGet(value)
 
@@ -185,10 +184,9 @@ func (q *coalescingQueueImpl) GetWithContext(ctx context.Context) (value any, er
 
 		if q.list.Len() > 0 {
 			front, value := q.popFrontLocked()
+			q.putNodeLocked(front) // 锁内归还节点，镜像 Get
 
 			q.lock.Unlock()
-
-			q.elementpool.Put(front)
 
 			q.config.callback.OnGet(value)
 
@@ -217,8 +215,8 @@ func (q *coalescingQueueImpl) GetWithContext(ctx context.Context) (value any, er
 }
 
 // Shutdown 立即关停并清空双向 key 索引。先委托嵌入 queueImpl 完成 closeNow
-// （清空容器并归还节点），再持锁清空索引，防止容器清理后残留指向已归还节点
-// 的幽灵引用。委托调用完成后才取锁，无锁重入。
+// （清空容器并丢弃节点交 GC），再持锁清空索引，防止容器清理后残留指向
+// 已丢弃节点的幽灵引用。委托调用完成后才取锁，无锁重入。
 func (q *coalescingQueueImpl) Shutdown() {
 	q.queueImpl.Shutdown()
 

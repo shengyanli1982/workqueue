@@ -127,6 +127,8 @@ type DeadLetterQueue = interface {
 }
 
 // LeasedQueue 在基础队列上提供租约消费语义。
+// 关停时仍残留的在租租约被丢弃并计数（DiscardedLeased，镜像
+// DiscardedDelayed 经可选接口断言暴露，非本接口成员）。
 type LeasedQueue = interface {
 	Queue
 
@@ -181,6 +183,8 @@ type DoubleEndedQueue = interface {
 type Deque = DoubleEndedQueue
 
 // TimerQueue 在基础队列上提供按绝对时间调度入队。
+// 关停时堆中未搬运的调度项被丢弃并计数（DiscardedScheduled，镜像
+// DiscardedDelayed 经可选接口断言暴露，非本接口成员）。
 type TimerQueue = interface {
 	Queue
 
@@ -196,6 +200,8 @@ type TimerQueue = interface {
 // FairQueue 按 key 划分 lane 的公平队列：同 key FIFO、跨 key round-robin，
 // 防止单一 key 洪泛饿死其他 key；key 数超过 lane 数时同桶退化 FIFO。
 // v1 无新增方法，复用基础队列的幂等簿记、阻塞消费与优雅关停能力。
+// keyFunc 在队列锁内执行；默认实现对非基本类型值走反射格式化，
+// 复杂值场景必须自定义 keyFunc（警示见 FairKeyFunc）。
 type FairQueue = interface {
 	Queue
 }
@@ -419,6 +425,13 @@ type RetryKeyFunc = func(value any) string
 // 必须快速、无副作用，禁止在 fn 中回调本队列任何方法（死锁风险），
 // 契约同 queueImpl.Range 的 fn。
 // 稳定 key 要求：同值必须恒得同 key，否则 Done 重入队会发生 lane 漂移。
+//
+// 警示：默认实现（defaultRetryKeyFunc）仅对 string/int/int64/uint64/bool
+// 五种基本类型有特化快路径，其余类型（struct/指针/slice 等）一律回退
+// fmt.Sprintf("%T:%#v") 反射格式化（伴随堆分配，嵌套结构代价更高）；
+// 锁内执行会显著放大临界区，高并发下吞吐塌方、延迟长尾。
+// 入队值为非基本类型时必须经 FairQueueConfig.WithKeyFunc 自定义廉价实现，
+// 禁止在高并发热路径使用默认实现。
 type FairKeyFunc = func(value any) string
 
 // Set 抽象了幂等模式下使用的集合能力。

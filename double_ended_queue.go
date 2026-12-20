@@ -18,13 +18,13 @@ type doubleEndedQueueImpl struct {
 
 // NewDoubleEndedQueue 创建双端队列。复用 newQueue 与基础 queueImpl，
 // 容器采用 wrapInternalList，并保留同一链表的类型化引用供双端操作。
+// 节点复用由 queueImpl 内嵌 freelist 承担（主队列与双端路径共用）。
 // 幂等模式完全支持（PutFront/GetBack 与 Put/Get 共享同一套簿记）。
 func NewDoubleEndedQueue(config *QueueConfig) DoubleEndedQueue {
-	pool := lst.NewNodePool()
 	l := lst.New()
 
 	impl := &doubleEndedQueueImpl{list: l}
-	impl.queueImpl = newQueue(&wrapInternalList{List: l}, pool, config)
+	impl.queueImpl = newQueue(&wrapInternalList{List: l}, config)
 
 	return impl
 }
@@ -35,8 +35,10 @@ func NewDeque(config *QueueConfig) Deque {
 }
 
 // PutFront 将元素插入队首。逐行镜像 queueImpl.Put 的幂等/非幂等双路径与锁纪律，
-// 唯一差异是入队方向为队首（list.PushFront）。锁内复查 closed 防止关停窗口丢失；
-// 入队后唤醒阻塞消费者，出锁后触发 OnPut 回调。
+// 唯一差异是入队方向为队首（list.PushFront）。锁内复查 closed/draining 防止
+// 关停与 drain 放行窗口丢失（与 isDrained 同锁串行化，镜像 queueImpl.Put）；
+// 入队后唤醒阻塞消费者，出锁后触发 OnPut 回调。取节点在锁内完成
+// （freelist 由 q.lock 保护，镜像 queueImpl.Put），拒绝路径零节点操作。
 // 幂等模式下元素处于处理中时，PutFront 仅打挂起标记，Done 重入队统一
 // 追加至队尾（前插语义在该路径退化）。
 func (q *doubleEndedQueueImpl) PutFront(value any) error {
@@ -49,40 +51,31 @@ func (q *doubleEndedQueueImpl) PutFront(value any) error {
 		return ErrElementIsNil
 	}
 
+	q.lock.Lock()
+	if q.closed.Load() || q.draining.Load() {
+		q.lock.Unlock()
+		return ErrQueueIsClosed
+	}
+
 	if q.config.idempotent {
-		// 锁外取节点，拒绝路径在锁外归还池，缩短临界区。
-		last := q.elementpool.Get()
-		last.Value = value
-		q.lock.Lock()
-		if q.closed.Load() {
-			q.lock.Unlock()
-			q.elementpool.Put(last)
-			return ErrQueueIsClosed
-		}
 		if q.processing.Contains(value) {
 			// 元素处理中：打挂起标记，真实重入队推迟到 Done 时完成。
 			q.state.TryAdd(value)
 			q.lock.Unlock()
-			q.elementpool.Put(last)
 		} else {
 			if !q.state.TryAdd(value) {
 				q.lock.Unlock()
-				q.elementpool.Put(last)
 				return ErrElementAlreadyExist
 			}
+			last := q.getNodeLocked()
+			last.Value = value
 			q.list.PushFront(last)
 			q.notifyWaitersLocked()
 			q.lock.Unlock()
 		}
 	} else {
-		last := q.elementpool.Get()
+		last := q.getNodeLocked()
 		last.Value = value
-		q.lock.Lock()
-		if q.closed.Load() {
-			q.lock.Unlock()
-			q.elementpool.Put(last)
-			return ErrQueueIsClosed
-		}
 		q.list.PushFront(last)
 		q.notifyWaitersLocked()
 		q.lock.Unlock()
@@ -95,7 +88,8 @@ func (q *doubleEndedQueueImpl) PutFront(value any) error {
 // GetBack 非阻塞弹出队尾元素。逐行镜像 queueImpl.Get 与 popLocked 的簿记
 // （幂等：state.TryRemove + processing.TryAdd；非幂等：drainTracking 时 inFlight 计数），
 // 唯一差异是弹出方向为队尾（list.PopBack）。队列空返回 ErrQueueIsEmpty，
-// 关停返回 ErrQueueIsClosed；出锁后归还节点并触发 OnGet 回调。
+// 关停返回 ErrQueueIsClosed；锁内归还节点（putNodeLocked，镜像 queueImpl.Get），
+// 出锁后触发 OnGet 回调。
 func (q *doubleEndedQueueImpl) GetBack() (any, error) {
 
 	if q.IsClosed() {
@@ -119,9 +113,9 @@ func (q *doubleEndedQueueImpl) GetBack() (any, error) {
 		q.inFlight.Add(1)
 	}
 
-	q.lock.Unlock()
+	q.putNodeLocked(back)
 
-	q.elementpool.Put(back)
+	q.lock.Unlock()
 
 	q.config.callback.OnGet(value)
 

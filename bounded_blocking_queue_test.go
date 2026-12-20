@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,5 +201,215 @@ func TestBoundedBlockingQueue_ConcurrentPutShutdown_RejectAfterClose(t *testing.
 			assert.ErrorIs(t, q.PutWithContext(context.Background(), i), ErrQueueIsClosed,
 				"PutWithContext after Shutdown must be rejected")
 		}
+	}
+}
+
+// TestBoundedBlockingQueue_FastPath_BlockedWakeupByShutdown 钉住快速通道不丢唤醒：
+// 快速通道 miss（队列满/空）后落回的阻塞 select 必须仍被 Shutdown 唤醒。
+// 若落回路径遗漏 closed case，goroutine 将永久阻塞，由超时分支 FAIL 暴露。
+func TestBoundedBlockingQueue_FastPath_BlockedWakeupByShutdown(t *testing.T) {
+	t.Run("PutBlockedOnFullQueue", func(t *testing.T) {
+		q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(1))
+		assert.NoError(t, q.Put("fill")) // 占满唯一槽位，后续 Put 快速通道必 miss
+
+		errc := make(chan error, 1)
+		go func() { errc <- q.Put("blocked") }()
+		time.Sleep(20 * time.Millisecond) // 确保 goroutine 已落回阻塞 select
+
+		q.Shutdown()
+		select {
+		case err := <-errc:
+			assert.ErrorIs(t, err, ErrQueueIsClosed)
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked Put not woken by Shutdown: lost wakeup on fallback select")
+		}
+	})
+
+	t.Run("GetBlockedOnEmptyQueue", func(t *testing.T) {
+		q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(1))
+
+		errc := make(chan error, 1)
+		go func() { _, err := q.Get(); errc <- err }()
+		time.Sleep(20 * time.Millisecond) // 确保 goroutine 已落回阻塞 select
+
+		q.Shutdown()
+		select {
+		case err := <-errc:
+			assert.ErrorIs(t, err, ErrQueueIsClosed)
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked Get not woken by Shutdown: lost wakeup on fallback select")
+		}
+	})
+}
+
+// TestBoundedBlockingQueue_FastPath_CtxCancelPriority 钉住 ctx 变体快速通道的
+// 取消优先语义：ctx 已取消时，即便 items/slots 令牌就绪（快速通道可命中），
+// 也必须确定性返回 ctx.Err()。原三路 select 在 ctx.Done 与令牌 case 同时就绪
+// 时随机二选一，返回 ctx.Err() 本就是合法结果，此处仅将其确定化。
+func TestBoundedBlockingQueue_FastPath_CtxCancelPriority(t *testing.T) {
+	q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(1))
+	defer q.Shutdown()
+
+	assert.NoError(t, q.Put("v")) // items 令牌就绪，快速通道本可直接命中
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := q.GetWithContext(ctx)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	err = q.PutWithContext(ctx, "x") // 容量 1 已满，无论快慢路径都须返回取消错误
+	assert.ErrorIs(t, err, context.Canceled)
+
+	// 令牌未被取消路径消耗：新 ctx 仍可正常取出元素。
+	v, err := q.GetWithContext(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, "v", v)
+}
+
+// TestBoundedBlockingQueue_FastPath_TokenConservation 钉住快速通道令牌守恒：
+// 并发 Put/Get 压力（混合快/慢路径、ctx 与非 ctx 入口）静默后，
+// slots+items 令牌总数必须恒等于容量（1:1 配对不泄漏、不重复），
+// 且消费到的元素与生产投入完全一致（不丢元素、不重复投递）。
+func TestBoundedBlockingQueue_FastPath_TokenConservation(t *testing.T) {
+	const (
+		capacity    = 8
+		goroutines  = 4
+		perRoutine  = 500
+		valueOffset = 1_000_000
+	)
+	q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(capacity)).(*boundedBlockingQueueImpl)
+	defer q.Shutdown()
+
+	var putSum, getSum atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < perRoutine; j++ {
+				value := int64(id*perRoutine+j) + valueOffset
+				var err error
+				if id%2 == 0 {
+					err = q.Put(value)
+				} else {
+					err = q.PutWithContext(context.Background(), value)
+				}
+				if err != nil {
+					t.Errorf("Put must succeed before shutdown: %v", err)
+					return
+				}
+				putSum.Add(value)
+			}
+		}(i)
+	}
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < perRoutine; j++ {
+				var (
+					v   any
+					err error
+				)
+				if id%2 == 0 {
+					v, err = q.Get()
+				} else {
+					v, err = q.GetWithContext(context.Background())
+				}
+				if err != nil {
+					t.Errorf("Get must succeed before shutdown: %v", err)
+					return
+				}
+				getSum.Add(v.(int64))
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 静默后令牌守恒：slots + items == capacity，且队内元素与 items 信号 1:1。
+	assert.Equal(t, capacity, len(q.slots)+len(q.items), "token conservation broken")
+	assert.Equal(t, len(q.items), q.Queue.Len(), "items tokens must pair with inner elements")
+	assert.Equal(t, putSum.Load(), getSum.Load(), "element loss or duplication detected")
+}
+
+// TestBoundedBlockingQueue_FastPath_ConcurrentShutdownDrain 钉住快速通道与
+// drain 并发（-race 运行）：
+//   - ShutdownWithDrain 完成后（drainDone 已置位），任何 Put 不得再成功；
+//   - 所有 Get 只返回值或 ErrQueueIsClosed，消费总数不超过生产成功总数；
+//   - closeNow 后所有阻塞 goroutine 必须被唤醒（wg.Wait 超时即 FAIL）。
+func TestBoundedBlockingQueue_FastPath_ConcurrentShutdownDrain(t *testing.T) {
+	const rounds = 20
+	for r := 0; r < rounds; r++ {
+		q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(4)).(*boundedBlockingQueueImpl)
+		var drainDone atomic.Bool
+		var putOK, getOK atomic.Int64
+
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for j := 0; j < 2000; j++ {
+					before := drainDone.Load()
+					var err error
+					if id%2 == 0 {
+						err = q.Put(j)
+					} else {
+						err = q.PutWithContext(context.Background(), j)
+					}
+					if err == nil {
+						if before {
+							t.Errorf("round %d: Put succeeded after drain completed", r)
+						}
+						putOK.Add(1)
+						continue
+					}
+					if !errors.Is(err, ErrQueueIsClosed) {
+						t.Errorf("round %d: Put returned unexpected error: %v", r, err)
+					}
+					return
+				}
+			}(i)
+		}
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for {
+					var err error
+					if id%2 == 0 {
+						_, err = q.Get()
+					} else {
+						_, err = q.GetWithContext(context.Background())
+					}
+					if err != nil {
+						if !errors.Is(err, ErrQueueIsClosed) {
+							t.Errorf("round %d: Get returned unexpected error: %v", r, err)
+						}
+						return
+					}
+					getOK.Add(1)
+				}
+			}(i)
+		}
+
+		// 变化 drain 触发相位，覆盖快速通道命中/miss 与 draining 置位的交错。
+		time.Sleep(time.Duration(r%4) * time.Millisecond)
+		drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		drainErr := q.ShutdownWithDrain(drainCtx)
+		cancel()
+		assert.NoError(t, drainErr, "round %d: drain should complete within timeout", r)
+		drainDone.Store(true)
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d: goroutines hung after ShutdownWithDrain: lost wakeup", r)
+		}
+		assert.LessOrEqual(t, getOK.Load(), putOK.Load(),
+			"round %d: consumed more items than produced", r)
 	}
 }

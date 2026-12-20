@@ -19,11 +19,12 @@ const (
 )
 
 // priorityQueueImpl 使用红黑树按优先级排序。
+// 节点复用经内层 queueImpl 的内嵌 freelist（qi.lock 保护）：PutWithPriority
+// 锁内取节点、内层 Get 锁内归还，堆节点在同一 freelist 上闭合复用。
 type priorityQueueImpl struct {
 	Queue
-	config      *PriorityQueueConfig
-	sorting     *hp.RBTree
-	elementpool *lst.NodePool
+	config  *PriorityQueueConfig
+	sorting *hp.RBTree
 	// draining 排空标记，置位后拒绝新的入队。
 	draining atomic.Bool
 }
@@ -46,12 +47,11 @@ func NewPriorityQueue(config *PriorityQueueConfig) PriorityQueue {
 	}
 
 	q := &priorityQueueImpl{
-		config:      config,
-		sorting:     hp.New(),
-		elementpool: lst.NewNodePool(),
+		config:  config,
+		sorting: hp.New(),
 	}
 
-	q.Queue = newQueue(&wrapInternalHeap{RBTree: q.sorting}, q.elementpool, &config.QueueConfig)
+	q.Queue = newQueue(&wrapInternalHeap{RBTree: q.sorting}, &config.QueueConfig)
 
 	return q
 }
@@ -101,17 +101,21 @@ func (q *priorityQueueImpl) PutWithPriority(value any, priority int64) error {
 		return ErrElementIsNil
 	}
 
-	last := q.elementpool.Get()
-	last.Value = value
-	last.Priority = priority
-
 	qi := q.Queue.(*queueImpl)
 	qi.lock.Lock()
-	if q.IsClosed() {
+	// 锁内复查 closed/draining（外层自有 draining 标记）：堆即内层容器，
+	// 本锁段与末次 isDrained 经同一把 qi.lock 串行化，凡在轮询放行之后
+	// 取得锁的锁段必见 draining=true，关闭 drain 放行至内层 Shutdown 的
+	// 偷渡窗口（镜像 queueImpl.Put 的锁内复查）。
+	if q.IsClosed() || q.draining.Load() {
 		qi.lock.Unlock()
-		q.elementpool.Put(last)
 		return ErrQueueIsClosed
 	}
+	// 取节点在锁内（内层 freelist 由 qi.lock 保护，镜像 queueImpl.Put）：
+	// 内层 Get 弹出的节点回流同一 freelist，拒绝路径零节点操作。
+	last := qi.getNodeLocked()
+	last.Value = value
+	last.Priority = priority
 	q.sorting.Push(last)
 	// 唤醒阻塞在 GetWithContext 上的消费者。
 	qi.notifyWaitersLocked()

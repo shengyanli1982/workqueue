@@ -771,3 +771,110 @@ func TestLeasedQueue_Concurrent_MixedOps_ShutdownWithDrain(t *testing.T) {
 	assert.Equal(t, 0, q.Len())
 	assert.Empty(t, q.LeaseInfos())
 }
+
+// TestLeasedQueueImpl_DiscardedLeased DiscardedLeased() 经可选接口断言暴露
+// （镜像 DiscardedDelayed/DiscardedParked 先例：impl 方法、非 LeasedQueue 接口成员）；
+// 关停时残留的 N 个在租租约被丢弃并计数为 N。
+func TestLeasedQueueImpl_DiscardedLeased(t *testing.T) {
+	config := NewLeasedQueueConfig().
+		WithLeaseDuration(time.Minute).
+		WithScanInterval(time.Hour)
+	q := NewLeasedQueue(config)
+
+	// 可选接口断言。
+	dq, ok := q.(interface{ DiscardedLeased() int64 })
+	assert.True(t, ok, "leased queue must expose DiscardedLeased via optional interface")
+
+	// 关停前为 0。
+	assert.Zero(t, dq.DiscardedLeased(), "fresh queue must report zero discarded")
+
+	// 登记 3 个在租租约且不 Ack/Nack，随关停丢弃并计数。
+	ids := make(map[string]struct{}, 3)
+	for i := 0; i < 3; i++ {
+		assert.NoError(t, q.Put(i))
+		_, leaseID, err := q.GetWithLease(time.Minute)
+		assert.NoError(t, err)
+		ids[leaseID] = struct{}{}
+	}
+	assert.Len(t, ids, 3, "lease IDs must be unique map keys")
+
+	q.Shutdown()
+
+	assert.Equal(t, int64(3), dq.DiscardedLeased(),
+		"DiscardedLeased must count exactly the residual leases dropped at Shutdown")
+}
+
+// TestLeasedQueueImpl_DiscardedLeased_AckedNotCounted 已 Ack/Nack 的租约不计入丢弃：
+// 只有关停时刻仍残留的租约才计数（与 DiscardedDelayed 的"仅未到期滞留项"口径一致）。
+func TestLeasedQueueImpl_DiscardedLeased_AckedNotCounted(t *testing.T) {
+	config := NewLeasedQueueConfig().
+		WithLeaseDuration(time.Minute).
+		WithScanInterval(time.Hour)
+	q := NewLeasedQueue(config)
+	defer q.Shutdown()
+
+	dq, ok := q.(interface{ DiscardedLeased() int64 })
+	assert.True(t, ok)
+
+	// Ack 路径：确认后租约表移除，不计丢弃。
+	assert.NoError(t, q.Put("ack"))
+	_, ackID, err := q.GetWithLease(time.Minute)
+	assert.NoError(t, err)
+	assert.NoError(t, q.Ack(ackID))
+
+	// Nack 路径：重入队后租约表移除，不计丢弃。
+	assert.NoError(t, q.Put("nack"))
+	_, nackID, err := q.GetWithLease(time.Minute)
+	assert.NoError(t, err)
+	assert.NoError(t, q.Nack(nackID, errors.New("retry")))
+
+	assert.Zero(t, dq.DiscardedLeased(), "acked/nacked leases must not count as discarded")
+
+	// 残留 1 个租约（Nack 重入队的元素再次被租出后不确认），关停计数恰为 1。
+	_, residualID, err := q.GetWithLease(time.Minute)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, residualID)
+
+	q.Shutdown()
+	assert.Equal(t, int64(1), dq.DiscardedLeased(),
+		"only the residual lease must be counted at Shutdown")
+}
+
+// TestLeasedQueue_LeaseID_OpaqueContract 租约 ID 为不透明令牌：唯一、非空、可作 map key；
+// GetWithLease 与 GetWithLeaseWithContext 共享同一序号空间，混合调用不产生碰撞。
+func TestLeasedQueue_LeaseID_OpaqueContract(t *testing.T) {
+	config := NewLeasedQueueConfig().
+		WithLeaseDuration(time.Minute).
+		WithScanInterval(time.Hour)
+	q := NewLeasedQueue(config)
+	defer q.Shutdown()
+
+	blocking := leasedBlockingOf(t, q)
+
+	const n = 500
+	seen := make(map[string]struct{}, 2*n)
+	ctx := context.Background()
+
+	for i := 0; i < n; i++ {
+		assert.NoError(t, q.Put(i))
+
+		var leaseID string
+		var err error
+		if i%2 == 0 {
+			_, leaseID, err = q.GetWithLease(time.Minute)
+		} else {
+			_, leaseID, err = blocking.GetWithLeaseWithContext(ctx, time.Minute)
+		}
+		assert.NoError(t, err)
+		assert.NotEmpty(t, leaseID, "lease ID must never be empty")
+		seen[leaseID] = struct{}{}
+	}
+
+	assert.Len(t, seen, n, "lease IDs must be unique and usable as map keys")
+
+	// 全部 ID 均可被 Ack 精确命中（map key 往返一致）。
+	for id := range seen {
+		assert.NoError(t, q.Ack(id), "every issued lease ID must resolve back to its lease")
+	}
+	assert.Empty(t, q.LeaseInfos())
+}

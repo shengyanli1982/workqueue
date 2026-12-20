@@ -76,10 +76,14 @@ func (q *boundedBlockingQueueImpl) Put(value any) error {
 		return ErrElementIsNil
 	}
 
-	select {
-	case <-q.closed:
-		return ErrQueueIsClosed
-	case <-q.slots:
+	// 快速通道：非阻塞取槽位，命中直达获取后复查；
+	// miss（队列满或信号已被 closeNow 排空）落回原阻塞 select（仍含 closed case）。
+	if !q.acquireSlotFast() {
+		select {
+		case <-q.closed:
+			return ErrQueueIsClosed
+		case <-q.slots:
+		}
 	}
 
 	// 获取槽位后复查：等待期间的 drain/Shutdown 不得再接收新元素。
@@ -105,10 +109,14 @@ func (q *boundedBlockingQueueImpl) Get() (value any, err error) {
 		return nil, ErrQueueIsClosed
 	}
 
-	select {
-	case <-q.closed:
-		return nil, ErrQueueIsClosed
-	case <-q.items:
+	// 快速通道：非阻塞取 items 信号，命中直接出队；
+	// miss 落回阻塞 select（仍含 closed case，不丢关停唤醒）。
+	if !q.acquireItemFast() {
+		select {
+		case <-q.closed:
+			return nil, ErrQueueIsClosed
+		case <-q.items:
+		}
 	}
 
 	value, err = q.Queue.Get()
@@ -134,12 +142,23 @@ func (q *boundedBlockingQueueImpl) PutWithContext(ctx context.Context, value any
 		return ErrElementIsNil
 	}
 
+	// 快速通道：先非阻塞判定 ctx 取消（未取消时 Done() 为 nil 或未就绪 channel，
+	// default 零成本命中），再尝试非阻塞取槽位；miss 落回原三路阻塞 select。
+	// 已取消的 ctx 确定性返回 ctx.Err()——原三路 select 在 ctx.Done 与 slots
+	// 同时就绪时本就随机二选一，此处仅将合法结果之一确定化，优先响应取消。
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-q.closed:
-		return ErrQueueIsClosed
-	case <-q.slots:
+	default:
+	}
+	if !q.acquireSlotFast() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-q.closed:
+			return ErrQueueIsClosed
+		case <-q.slots:
+		}
 	}
 
 	if q.draining.Load() || q.IsClosed() {
@@ -163,12 +182,21 @@ func (q *boundedBlockingQueueImpl) GetWithContext(ctx context.Context) (any, err
 		return nil, ErrQueueIsClosed
 	}
 
+	// 快速通道：先非阻塞判定 ctx 取消，再尝试非阻塞取 items 信号；
+	// miss 落回原三路阻塞 select。ctx 取消优先语义与 PutWithContext 一致。
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-q.closed:
-		return nil, ErrQueueIsClosed
-	case <-q.items:
+	default:
+	}
+	if !q.acquireItemFast() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-q.closed:
+			return nil, ErrQueueIsClosed
+		case <-q.items:
+		}
 	}
 
 	value, err := q.Queue.Get()
@@ -199,6 +227,13 @@ func (q *boundedBlockingQueueImpl) ShutdownWithDrain(ctx context.Context) error 
 	q.draining.Store(true)
 
 	inner := q.Queue.(*queueImpl)
+	// 置位内层 draining：获取槽位后的复查（Put/PutWithContext）与委托的
+	// inner.Put 非同一原子段，复查通过后 inner.Put 仍可能停摆，在 drain
+	// 放行至 closeNow 的窗口内偷渡入内层被静默丢弃。内层 draining 与末次
+	// isDrained 经同一把内层锁串行化，inner.Put 的锁内复查彻底关闭该窗口
+	// （内层修复自动覆盖委托路径，Put 侧无需追加检查）。本队列无归还/搬运
+	// 路径依赖 drain 期间 inner.Put 成功，置位内层 draining 无副作用。
+	inner.draining.Store(true)
 
 	err := waitForDrain(ctx, inner.IsClosed, inner.isDrained)
 
@@ -232,6 +267,41 @@ drainSlots:
 		default:
 			return
 		}
+	}
+}
+
+// acquireSlotFast 非阻塞尝试获取一个槽位令牌（Put/PutWithContext 快速通道）。
+// 单 case select+default 编译为 selectnbs，跳过多路 selectgo 的 sellock
+// 加锁与轮询开销（热路径优化点）。
+//
+// 竞态安全性（与 closeNow 并发时 hit/miss 均闭环）：
+//   - closed 已关闭但 closeNow 尚未排空 slots 时命中残留令牌：获取槽位后的
+//     draining/IsClosed 复查会拒绝入队并经 releaseSlot 配平令牌，与慢路径
+//     select 随机选中 slots case 的行为一致，无令牌泄漏；
+//   - closeNow 已排空 slots：必然 miss，调用方落回的阻塞 select 含 closed
+//     case 且此时 closed 已就绪，立即命中关停分支，不丢关停唤醒。
+func (q *boundedBlockingQueueImpl) acquireSlotFast() bool {
+	select {
+	case <-q.slots:
+		return true
+	default:
+		return false
+	}
+}
+
+// acquireItemFast 非阻塞尝试获取一个 items 信号（Get/GetWithContext 快速通道）。
+// 编译路径与竞态论证同 acquireSlotFast：
+//   - 关停竞态窗口内命中残留令牌时，内层队列可能已排空，Queue.Get 的错误
+//     经既有对齐路径处理（releaseSlot 归还槽位 + ErrQueueIsEmpty 对齐为
+//     ErrQueueIsClosed），与慢路径 select 随机选中 items case 的行为一致；
+//   - closeNow 已排空 items：必然 miss，落回的阻塞 select 含 closed case，
+//     立即命中关停分支，不丢唤醒。
+func (q *boundedBlockingQueueImpl) acquireItemFast() bool {
+	select {
+	case <-q.items:
+		return true
+	default:
+		return false
 	}
 }
 

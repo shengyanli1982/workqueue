@@ -28,7 +28,9 @@ func fairLane(key string, lanes int) int {
 // 下一个服务位置；lane 由空转非空时挂入环尾，弹空时摘除，环不变量保证
 // active[cursor] 恒为非空 lane。
 // 与 queueImpl 共用一把锁，所有方法在持锁临界区内被串行调用，无需额外同步。
-// keyFunc 在锁内执行（Push 位于 Put/Done 重入队的临界区内），契约见 FairKeyFunc。
+// keyFunc 在锁内执行（Push 位于 Put/Done 重入队的临界区内），契约见 FairKeyFunc；
+// 默认 keyFunc 对非基本类型值走 fmt.Sprintf("%T:%#v") 反射格式化，
+// 复杂值高并发场景必须自定义（警示见 FairKeyFunc/NewFairQueue）。
 type wrapFairList struct {
 	lanes   []*lst.List
 	active  []int // 非空 lane 下标环（环序即服务序）
@@ -128,7 +130,7 @@ func (f *wrapFairList) Len() int64 {
 }
 
 // Cleanup 清空全部 lane 与活跃环，重置为空状态。节点本身不在此释放，
-// 由调用方（closeNow）先经 Range 收集再统一归还池。
+// 由调用方（closeNow）统一丢弃交 GC（丢弃论证见 queueImpl.closeNow）。
 func (f *wrapFairList) Cleanup() {
 	for _, l := range f.lanes {
 		l.Cleanup()
@@ -143,8 +145,14 @@ func (f *wrapFairList) Cleanup() {
 // 复用 newQueue 与基础 queueImpl，仅将容器替换为 wrapFairList，
 // 幂等簿记、阻塞消费与优雅关停能力全量继承（WithValueIdempotent 正常支持）。
 // 回调复用 QueueCallback，无独立扩展。
+//
+// 警示：keyFunc 在队列锁内执行（Put/Done 重入队临界区）。默认 keyFunc 仅对
+// string/int/int64/uint64/bool 有特化快路径，非基本类型值（struct/指针/slice
+// 等）一律走 fmt.Sprintf("%T:%#v") 反射格式化，显著放大临界区；此类值必须
+// 经 WithKeyFunc 自定义廉价实现，禁止在高并发热路径使用默认配置
+// （契约与详细警示见 FairKeyFunc）。
 func NewFairQueue(config *FairQueueConfig) FairQueue {
 	config = isFairQueueConfigEffective(config)
 
-	return newQueue(newWrapFairList(config.keyFunc, config.lanes), lst.NewNodePool(), &config.QueueConfig)
+	return newQueue(newWrapFairList(config.keyFunc, config.lanes), &config.QueueConfig)
 }

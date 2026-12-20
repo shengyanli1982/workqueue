@@ -1,6 +1,7 @@
 package workqueue
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -138,6 +139,75 @@ func TestTimerQueue_PutAfter_Immediate_ReplacesPending(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	_, err = q.Get()
 	assert.ErrorIs(t, err, ErrQueueIsEmpty, "pending node must be replaced by the immediate delivery")
+}
+
+// TestTimerQueue_PutAfter_DirectFail_RestoresPendingSchedule 缺陷 #2 钉住：
+// 直通路径内层 Put 失败（幂等去重 ErrElementAlreadyExist）时必须回滚
+// 已摘除的旧堆节点——错误已返回，旧调度不得被静默取消（到期仍投递）。
+func TestTimerQueue_PutAfter_DirectFail_RestoresPendingSchedule(t *testing.T) {
+	config := NewTimerQueueConfig()
+	config.WithValueIdempotent()
+	q := NewTimerQueue(config)
+	defer q.Shutdown()
+
+	// "dup" 已在内层队列：后续直通 Put 必然命中 ErrElementAlreadyExist。
+	assert.NoError(t, q.Put("dup"))
+	// 旧调度：200ms 后到期（进堆）。
+	assert.NoError(t, q.PutAfter("dup", 200*time.Millisecond))
+
+	// 直通重排：内层 Put 失败。修复前旧堆节点已被摘除且不回滚，
+	// 旧调度静默丢失（RED：下方 HeapRange 计数为 0）。
+	err := q.PutAfter("dup", -10*time.Millisecond)
+	assert.ErrorIs(t, err, ErrElementAlreadyExist)
+
+	// 回滚断言 1：旧调度仍在堆中。
+	count := 0
+	q.HeapRange(func(value any, _ int64) bool {
+		count++
+		assert.Equal(t, "dup", value)
+		return true
+	})
+	assert.Equal(t, 1, count, "failed direct put must restore the pending schedule, not silently cancel it")
+
+	// 回滚断言 2：先消费掉内层同值项（Get+Done 清空幂等簿记），
+	// 旧调度到期后仍投递。
+	v, err := q.Get()
+	assert.NoError(t, err)
+	assert.Equal(t, "dup", v)
+	q.Done(v)
+
+	v2, err := waitQueueGet(t, q, time.Second)
+	assert.NoError(t, err, "restored schedule must still deliver at its original deadline")
+	assert.Equal(t, "dup", v2)
+	q.Done(v2)
+}
+
+// TestTimerQueue_Cancel_MidHeap 非堆顶命中：迭代扫描须跨分支定位中间节点
+// （含 DeepEqual fallback 的非可比值），未命中值返回 false 且不误删。
+func TestTimerQueue_Cancel_MidHeap(t *testing.T) {
+	q := NewTimerQueue(nil)
+	defer q.Shutdown()
+
+	now := time.Now()
+	assert.NoError(t, q.PutAt("a", now.Add(time.Hour)))
+	assert.NoError(t, q.PutAt("b", now.Add(2*time.Hour)))
+	assert.NoError(t, q.PutAt("c", now.Add(3*time.Hour)))
+	assert.NoError(t, q.PutAt([]int{7}, now.Add(90*time.Minute)))
+
+	assert.True(t, q.Cancel("b"), "mid-heap node must be found by the scan")
+	assert.True(t, q.Cancel([]int{7}), "non-comparable mid-heap node must match via DeepEqual")
+	assert.False(t, q.Cancel("missing"))
+
+	remaining := make(map[string]bool, 2)
+	q.HeapRange(func(value any, _ int64) bool {
+		if s, ok := value.(string); ok {
+			remaining[s] = true
+		}
+		return true
+	})
+	assert.True(t, remaining["a"])
+	assert.True(t, remaining["c"])
+	assert.Len(t, remaining, 2)
 }
 
 func TestTimerQueue_Cancel_NonComparableValue(t *testing.T) {
@@ -328,6 +398,126 @@ func TestTimerQueue_PutAt_Cancel_Shutdown_Concurrent(t *testing.T) {
 			"round %d: Cancel after Shutdown must return false", round)
 		assert.False(t, q.Cancel("never-inserted"),
 			"round %d: Cancel of absent value must return false", round)
+	}
+}
+
+// TestTimerQueueImpl_ShutdownDiscardsUndueItems 关停丢弃契约（镜像 delaying Q4a）：
+// Shutdown 丢弃未到期调度项，不可被 Get、HeapRange 不可见，计入 discardedScheduled。
+func TestTimerQueueImpl_ShutdownDiscardsUndueItems(t *testing.T) {
+	q := NewTimerQueue(nil)
+
+	future := time.Now().Add(time.Hour)
+	assert.NoError(t, q.PutAt("discard-1", future))
+	assert.NoError(t, q.PutAt("discard-2", future.Add(time.Minute)))
+	assert.NoError(t, q.PutAt("discard-3", future.Add(2*time.Minute)))
+
+	q.Shutdown()
+
+	_, err := q.Get()
+	assert.ErrorIs(t, err, ErrQueueIsClosed, "undue items must not be retrievable after Shutdown")
+
+	// 堆清空，Len 归零。
+	assert.Equal(t, 0, q.Len())
+	leaked := 0
+	q.HeapRange(func(value any, at int64) bool {
+		leaked++
+		return true
+	})
+	assert.Zero(t, leaked)
+
+	// discardedScheduled 计数丢弃的调度项。
+	impl := q.(*timerQueueImpl)
+	assert.Equal(t, int64(3), impl.discardedScheduled.Load(),
+		"discardedScheduled must count exactly the undue items dropped at Shutdown")
+}
+
+// TestTimerQueueImpl_DiscardedScheduled 镜像 DiscardedDelayed 先例（#15b）：
+// DiscardedScheduled() 经可选接口断言读取关停时丢弃的调度项计数。
+func TestTimerQueueImpl_DiscardedScheduled(t *testing.T) {
+	q := NewTimerQueue(nil)
+
+	// 可选接口断言。
+	tq, ok := q.(interface{ DiscardedScheduled() int64 })
+	assert.True(t, ok, "timer queue must expose DiscardedScheduled via optional interface")
+
+	// 关停前为 0。
+	assert.Zero(t, tq.DiscardedScheduled(), "fresh queue must report zero discarded")
+
+	// 放入未到期项后 Shutdown，按契约丢弃并计数。
+	assert.NoError(t, q.PutAfter("undue", time.Hour))
+	q.Shutdown()
+
+	assert.GreaterOrEqual(t, tq.DiscardedScheduled(), int64(1),
+		"DiscardedScheduled must count the undue item dropped at Shutdown")
+}
+
+// TestTimerQueueImpl_DiscardedScheduled_ShutdownWithDrain drain 路径同计数：
+// 未到期项不阻塞 drain，最终关闭时丢弃并计入 discardedScheduled。
+func TestTimerQueueImpl_DiscardedScheduled_ShutdownWithDrain(t *testing.T) {
+	q := NewTimerQueue(NewTimerQueueConfig()).(*timerQueueImpl)
+
+	assert.NoError(t, q.PutAfter("undue-1", time.Hour))
+	assert.NoError(t, q.PutAfter("undue-2", 2*time.Hour))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	assert.NoError(t, q.ShutdownWithDrain(ctx), "undue items must not block drain")
+
+	assert.Equal(t, int64(2), q.DiscardedScheduled(),
+		"undue items dropped at final close must be counted")
+	assert.Zero(t, q.Len())
+}
+
+// TestTimerQueueImpl_DiscardedScheduled_SchedulerEarlyExit 内层队列先关停后，
+// scheduler 弹出到期项搬运遇 ErrQueueIsClosed 早退，该丢弃项计入
+// DiscardedScheduled（对齐 delaying 先例的 rest+1 口径：+1 即当前已出堆
+// 未搬运项）；节点已出堆，closeNow 收集不到，不会重复计数。
+func TestTimerQueueImpl_DiscardedScheduled_SchedulerEarlyExit(t *testing.T) {
+	q := NewTimerQueue(NewTimerQueueConfig()).(*timerQueueImpl)
+
+	// 调度近到期项：留出 scheduler 处于 timer 等待的窗口。
+	assert.NoError(t, q.PutAfter("due-soon", 80*time.Millisecond))
+
+	// 仅关内层队列（timer 自身 closed 通道仍开）：到期后 scheduler
+	// 照常弹出该项，inner.Put 返回 ErrQueueIsClosed 触发早退。
+	q.Queue.Shutdown()
+
+	// 等待 scheduler 早退退出（defer wg.Done 触发）。
+	q.wg.Wait()
+
+	assert.Equal(t, int64(1), q.DiscardedScheduled(),
+		"the due item dropped by scheduler early-exit must be counted")
+
+	// 最终关闭：堆已空，closeNow 计数 0，同一项不被计两次。
+	q.Shutdown()
+	assert.Equal(t, int64(1), q.DiscardedScheduled(),
+		"closeNow must not double-count the item already dropped by scheduler")
+}
+
+// BenchmarkTimerQueue_CancelDeepScan 度量非堆顶命中的 O(n) 扫描路径：
+// 256 项在堆，反复取消深处（第 200 位）项并回插，每迭代触发两次
+// findNodeLocked 全量线性扫描（Cancel 查找 + PutAt 插入前去重）。
+func BenchmarkTimerQueue_CancelDeepScan(b *testing.B) {
+	q := NewTimerQueue(nil)
+	b.Cleanup(q.Shutdown)
+
+	base := time.Now().Add(time.Hour)
+	const heapSize = 256
+	const targetIdx = 200
+	for i := 0; i < heapSize; i++ {
+		if err := q.PutAt(1000+i, base.Add(time.Duration(i)*time.Minute)); err != nil {
+			b.Fatalf("put at failed: %v", err)
+		}
+	}
+	target := 1000 + targetIdx
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.Cancel(target)
+		if err := q.PutAt(target, base.Add(time.Duration(targetIdx)*time.Minute)); err != nil {
+			b.Fatalf("re-put failed: %v", err)
+		}
 	}
 }
 

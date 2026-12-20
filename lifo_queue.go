@@ -17,7 +17,7 @@ type Stack = LIFOQueue
 // NewLIFOQueue 创建后进先出队列。
 // 复用 newQueue 与基础 queueImpl，容器采用尾部弹出的 wrapInternalStack。
 func NewLIFOQueue(config *QueueConfig) LIFOQueue {
-	return newQueue(&wrapInternalStack{List: lst.New()}, lst.NewNodePool(), config)
+	return newQueue(&wrapInternalStack{List: lst.New()}, config)
 }
 
 // NewStack 创建栈（后进先出队列），等价于 NewLIFOQueue。

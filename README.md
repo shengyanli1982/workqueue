@@ -19,7 +19,7 @@ You can start with a simple FIFO queue, then evolve to LIFO (stack), circular (o
 - **Built for hot paths**: object pooling (`sync.Pool`), short lock critical sections, and `O(log n)` scheduling structures.
 - **Clear reliability semantics**: explicit errors, shutdown guarantees, idempotent mode, retry policy, and lease expiration recovery.
 - **Cross-platform confidence**: CI runs `go test -v ./...` on Linux, macOS, and Windows.
-- **Evidence over slogans**: the repo includes `455` tests and `155` benchmarks (counted as top-level Test/Benchmark functions).
+- **Evidence over slogans**: the repo includes `497` tests and `156` benchmarks (counted as top-level Test/Benchmark functions).
 
 ## Queue Portfolio
 
@@ -31,9 +31,9 @@ You can start with a simple FIFO queue, then evolve to LIFO (stack), circular (o
 | `RateLimitingQueue`    | Producer throttling        | Limiter-driven delay (built-in token bucket, per-item exponential backoff, `MaxOf` composition)                                                                   |
 | `RetryQueue`           | Transient failure recovery | Retry with pluggable policy (exponential built-in); automatic dead-letter promotion on exhaustion (`WithDeadLetterQueue`)                                         |
 | `DeadLetterQueue`      | Failure isolation          | Dead-letter capture, ack, and requeue                                                                                                                             |
-| `LeasedQueue`          | At-least-once workers      | Lease ID, ack/nack/extend, expired lease requeue, plus `OnNack` reason callback and `LeaseInfos` inspection                                                       |
+| `LeasedQueue`          | At-least-once workers      | Lease ID, ack/nack/extend, expired lease requeue, plus `OnNack` reason callback and `LeaseInfos` inspection; leases still held at close are discarded and counted (`DiscardedLeased`) |
 | `BoundedBlockingQueue` | Backpressure control       | Capacity-limited blocking `Put/Get` with `context.Context` (rejects `WithValueIdempotent` at construction)                                                        |
-| `TimerQueue`           | Scheduled tasks            | Exact-time enqueue (`PutAt`/`PutAfter`), cancellation, and in-place update on same-value reschedule                                                              |
+| `TimerQueue`           | Scheduled tasks            | Exact-time enqueue (`PutAt`/`PutAfter`), cancellation, and in-place update on same-value reschedule; undue items are discarded at close (`DiscardedScheduled`) |
 | `LIFOQueue` (alias `Stack`) | Undo stacks, DFS, backtracking | Last-in-first-out ordering (most recent element consumed first); reuses base-queue idempotent dedup, blocking `GetWithContext`, and graceful `ShutdownWithDrain` |
 | `CircularQueue`        | Bounded latest-wins buffers | Fixed-capacity ring that overwrites the oldest element when full (non-blocking producers), `Cap()` inspection (rejects `WithValueIdempotent` at construction)    |
 | `DoubleEndedQueue` (alias `Deque`) | Work stealing, sliding-window scheduling | FIFO `Put`/`Get` plus `PutFront`/`GetBack` for front insertion and back removal; full idempotent dedup support                                                   |
@@ -98,8 +98,9 @@ queue is empty now
 
 WorkQueue is optimized for sustained throughput and memory stability:
 
-- Queue/list nodes are recycled via `sync.Pool` to reduce allocation pressure.
-- In both idempotent and non-idempotent modes, node allocation is done outside the lock to shorten lock hold time.
+- Queue/list nodes are recycled through a bounded LIFO freelist embedded in each queue (cap 1024), guarded by the queue's own lock — no external pool and no extra synchronization on the hot path.
+- Node get/return are nanosecond slice operations inside the critical section; a returned node is simply dropped for the GC when the freelist is full, and the whole freelist is released at shutdown.
+- Delay/timer heap elements still use a separate `sync.Pool`-backed node pool.
 - Delayed and timed scheduling is backed by an internal red-black-tree structure.
 - Retry path avoids unnecessary delay-heap hops when delay is sub-millisecond.
 - Idempotent dedup sets are type-specialized (`string`/`int`/`int64`/`uint64` fast paths) to avoid interface boxing on the hot path; mixed-type writes fall back to a generic map.
@@ -147,6 +148,14 @@ BenchmarkRateLimitingQueue_PutWithLimitedAndGet-10      3293270        349.8 ns/
 
 Idempotent-mode `Get`/`Done` now carry in-flight tracking (the dual queued/in-processing sets), so they cost more than the plain FIFO path; the overhead scales with the number of in-flight elements.
 
+**Drain-window correctness is a deliberate cost.** Every `Put` path must close the TOCTOU gap where an operation stalled past its lock-free fast-path check could sneak into the container after draining starts, only to be silently dropped by the final close (violating the `ShutdownWithDrain` contract). Three protocols cover it, by structure:
+
+- **Under-lock draining recheck** — `Queue`, `DoubleEndedQueue`, `CoalescingQueue`, `ParkingLotQueue`, `PriorityQueue` (the container lives inside the queue lock): one extra atomic load, `<3%` on the plain path.
+- **`inTransit` counting** — `DelayingQueue`, `TimerQueue`, `LeasedQueue` direct paths (holding the wrapper lock across `inner.Put` would fire user callbacks under lock, breaking callback-lock discipline): an SC-atomic Dekker-style increment → recheck → decrement around every direct put. Costs `+8~14 ns/op` serial (`DelayingQueue_PutAndGet` `+29~35%`, `TimerQueue_PutAtGet` `+15.2%`, `RetryQueue_RetryPath` `+16~28%`, `RateLimitingQueue_PutWithLimited` `+9.2%`) and `+13~28%` at 12 workers from single-cache-line contention on the counter.
+- **Inner draining-flag reuse** — `BoundedBlockingQueue`, `DeadLetterQueue`: drain sets the inner queue's draining flag so delegated `inner.Put`s are rejected by the inner under-lock recheck; no path depends on inner puts succeeding during drain, so the flag is side-effect-free.
+
+A/B measured on i5-12400F, 12 workers, `-benchtime=2s`. This overhead is the accepted price of eliminating silent data loss in the drain window; reclaiming the 3~6 ns via merged atomic words or sharded counters was evaluated and rejected — the concurrency-protocol risk is asymmetric to the gain. Do not mistake these loads/increments for a regression to optimize away.
+
 ## Graceful Shutdown & Blocking Consumption
 
 **Graceful shutdown.** All queue variants implement `ShutdownWithDrain(ctx context.Context) error`, exposed through the optional `DrainableQueue` interface (io.Closer-style type assertion):
@@ -155,7 +164,7 @@ Idempotent-mode `Get`/`Done` now carry in-flight tracking (the dual queued/in-pr
 - Drain-phase visibility: `IsDraining()`, exposed through the optional `DrainingQueue` interface (io.Closer-style type assertion), reports `true` while `ShutdownWithDrain` is in progress (`IsClosed()` stays `false`), so a producer rejected with `ErrQueueIsClosed` can tell "draining" from "closed". After the drain completes both report `true`; after an immediate `Shutdown()`, `IsDraining()` stays `false`.
 - The call waits until queued items and in-flight items (`Get`-ed but not yet `Done`-ed) complete, then closes. On ctx timeout or cancel it force-closes and returns `ctx.Err()`.
 - Non-idempotent queues without drain tracking only wait for queued items to empty; in-flight elements are not visible there by design.
-- Delayed/timed items that have not fired are discarded at final close (counted in `discardedDelayed`); an item is never delivered earlier than promised.
+- Delayed/timed items that have not fired are discarded at final close (counted in `discardedDelayed` / `DiscardedScheduled`); leases still held at close are discarded and counted in `DiscardedLeased`; an item is never delivered earlier than promised.
 
 **Blocking consumption.** Queues support `GetWithContext(ctx context.Context) (any, error)`, exposed through the optional `BlockingGetQueue` interface:
 
