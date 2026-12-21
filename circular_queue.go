@@ -5,11 +5,9 @@ import (
 )
 
 // circularList 固定容量环形容器，实现 container 接口。
-// 环形缓冲 buf 存放 *lst.Node，head 指向最旧元素（队首），count 为当前元素数；
+// 环形缓冲存放 *lst.Node，head 指向最旧元素（队首），count 为当前元素数；
 // 满时 Push 逐出队首最旧元素并经 recycle 归还节点，实现"覆盖最旧"语义。
-// 与 queueImpl 共用一把锁，所有方法在持锁临界区内被串行调用，无需额外同步；
-// recycle 由构造函数接线为 queueImpl.putNodeLocked（q.lock 保护的内嵌 freelist），
-// 逐出归还发生在 Put 的持锁临界区内，锁契约天然满足。
+// 与 queueImpl 共用一把锁，所有方法在持锁临界区内被串行调用，无需额外同步。
 type circularList struct {
 	buf      []*lst.Node
 	head     int
@@ -33,8 +31,7 @@ func (c *circularList) Push(value any) {
 
 	if c.count == c.capacity {
 		// 满：逐出最旧元素，节点归还 freelist，head 前移。
-		// recycle 未接线时降级为直接丢弃交 GC（构造函数保证接线，
-		// 此守卫仅防御未来误用，丢弃语义永远安全）。
+		// recycle 未接线时降级为直接丢弃交 GC（此守卫仅防御未来误用）。
 		if c.recycle != nil {
 			c.recycle(c.buf[c.head])
 		}
@@ -86,8 +83,7 @@ func (c *circularList) Len() int64 {
 	return int64(c.count)
 }
 
-// Cleanup 清空环形容器引用，重置为空状态。节点本身不在此释放，
-// 由调用方（closeNow）统一丢弃交 GC（丢弃论证见 queueImpl.closeNow）。
+// Cleanup 清空环形容器引用，重置为空状态。节点本身由调用方统一丢弃交 GC。
 func (c *circularList) Cleanup() {
 	for i := range c.buf {
 		c.buf[i] = nil
@@ -120,10 +116,8 @@ func NewCircularQueue(config *CircularQueueConfig) CircularQueue {
 			"RetryQueue, LeasedQueue, DeadLetterQueue or TimerQueue for idempotent semantics")
 	}
 
-	// ring 的逐出回收接线到 queueImpl 内嵌 freelist：Put 入队经锁内
-	// getNodeLocked 取节点，覆盖逐出经 recycle（putNodeLocked）归还，
-	// Get 出队经锁内 putNodeLocked 归还，节点生命周期在同一 freelist
-	// 上闭合，避免逐出节点泄漏。
+	// ring 的逐出回收接线到 queueImpl 内嵌 freelist：Put 入队取节点，
+	// 覆盖逐出经 recycle 归还，Get 出队归还，节点生命周期在同一 freelist 上闭合。
 	ring := newCircularList(config.capacity)
 
 	impl := &circularQueueImpl{
@@ -135,8 +129,12 @@ func NewCircularQueue(config *CircularQueueConfig) CircularQueue {
 	return impl
 }
 
-// Cap 返回环形队列容量上限。返回 int64 的选型与内部 container.Len
-// 的计数类型对齐，容量与长度口径同型，避免跨层比较时的类型转换。
+// NewRingBuffer 创建环形缓冲区（固定容量环形队列），等价于 NewCircularQueue。
+func NewRingBuffer(config *CircularQueueConfig) RingBuffer {
+	return NewCircularQueue(config)
+}
+
+// Cap 返回环形队列容量上限。返回 int64 以与 container.Len 口径对齐。
 func (q *circularQueueImpl) Cap() int64 {
 	return q.capacity
 }

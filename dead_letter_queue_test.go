@@ -166,8 +166,7 @@ func TestDeadLetterQueue_Callback(t *testing.T) {
 	assert.Equal(t, []string{"dlq-cb-1"}, callback.requeues)
 }
 
-// TestDeadLetterQueue_ID_OpaqueContract normalize 自动生成的 ID 为不透明令牌：
-// 唯一、非空、可作 map key；调用方预置的 ID 不被覆盖。
+// TestDeadLetterQueue_ID_OpaqueContract 验证 ID 为不透明令牌：唯一、非空、可作 map key；预置 ID 不被覆盖。
 func TestDeadLetterQueue_ID_OpaqueContract(t *testing.T) {
 	q := NewDeadLetterQueue(nil)
 	defer q.Shutdown()
@@ -178,7 +177,7 @@ func TestDeadLetterQueue_ID_OpaqueContract(t *testing.T) {
 	for i := 0; i < n; i++ {
 		assert.NoError(t, q.PutDead(&DeadLetter{Payload: i}))
 	}
-	// 预置 ID 必须原样保留（normalize 仅填充缺失字段）。
+	// 预置 ID 原样保留。
 	assert.NoError(t, q.PutDead(&DeadLetter{Payload: "preset", ID: "user-id"}))
 
 	for i := 0; i < n+1; i++ {

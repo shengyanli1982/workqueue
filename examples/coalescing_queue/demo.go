@@ -7,13 +7,12 @@ import (
 	wkq "github.com/shengyanli1982/workqueue/v2"
 )
 
-// stateKeyFunc 值形如 map[string]any{"id":..., "state":...}，按用户 ID 生成折叠 key：
-// 同一用户的高频状态更新在队内至多保留一个待处理元素。
+// stateKeyFunc 按用户 ID 生成合并 key，同一用户的高频更新在队内最多保留一个待处理元素。
 func stateKeyFunc(value any) string {
 	return "user:" + value.(map[string]any)["id"].(string)
 }
 
-// stateSyncCallback 观察折叠事件：OnCoalesce 在队内旧值被新值替换时锁外触发。
+// stateSyncCallback 观察合并事件：OnCoalesce 在旧值被新值替换时于锁外触发。
 type stateSyncCallback struct {
 	folded int
 }
@@ -30,16 +29,16 @@ func (c *stateSyncCallback) OnCoalesce(oldValue any, newValue any) {
 }
 
 func main() {
-	// CoalescingQueue：高频状态同步场景——同 key 重复 Put 折叠（值 latest-wins、
-	// 保持首次入队位置），消费端只需处理最新状态，天然削峰。
+	// CoalescingQueue：同 key 的重复 Put 只保留最新值（latest-wins），位置不变，
+	// 消费端只需处理最新状态，天然削峰。
 	cb := &stateSyncCallback{}
 	q := wkq.NewCoalescingQueue(wkq.NewCoalescingQueueConfig().
 		WithKeyFunc(stateKeyFunc).
 		WithCallback(cb))
 	defer q.Shutdown()
 
-	// 用户 u1 的状态快速变化 typing -> online -> idle：队内只剩一个待处理元素；
-	// u2 正常入队。注意 WithValueIdempotent 不受支持，构造时会 panic 拒绝。
+	// u1 的状态快速变化 typing -> online -> idle，队内只保留最新的一个；u2 正常入队。
+	// 注意：WithValueIdempotent 不受支持，构造时会 panic。
 	_ = q.Put(map[string]any{"id": "u1", "state": "typing"})
 	_ = q.Put(map[string]any{"id": "u1", "state": "online"})
 	_ = q.Put(map[string]any{"id": "u1", "state": "idle"})
@@ -61,7 +60,7 @@ func main() {
 	}
 	fmt.Println("coalesce events:", cb.folded) // 2
 
-	// 元素被 Get 后同 key 新 Put 产生独立新元素（消费路径已清理索引，无幽灵折叠）。
+	// 元素被 Get 后，同 key 的新 Put 会产生独立的新元素，不会与已消费的元素合并。
 	_ = q.Put(map[string]any{"id": "u1", "state": "away"})
 	fmt.Println("length after fresh put:", q.Len()) // 1
 }

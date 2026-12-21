@@ -33,16 +33,12 @@ func NewQueue(config *QueueConfig) Queue {
 	return newQueue(&wrapInternalList{List: lst.New()}, config)
 }
 
-// nodeFreelistCap freelist 容量上界：满时归还的节点直接丢弃交 GC，
-// 限定单队列常驻空闲节点的内存规模（1024 × sizeof(lst.Node)(64B) ≈ 64KB 节点
-// + 1024 × 8B 切片指针数组 ≈ 8KB，合计 ≈ 72KB）。
+// nodeFreelistCap freelist 容量上界，满时归还的节点直接丢弃交 GC，
+// 限定单队列常驻空闲节点的内存规模。
 const nodeFreelistCap = 1024
 
-// getNodeLocked 从 freelist 弹出栈顶节点，栈空时新分配。弹出节点已在归还时
-// Reset（新分配节点为零值），可直接赋值使用。调用方必须持有 q.lock——
-// freelist 复用队列单锁，取节点从锁外移入锁内：slice pop 纳秒级，临界区
-// 增量可忽略，换取 sync.Pool 的 pin/unpin 与跨 P getSlow/popTail CAS 开销归零
-// （profile：put-only 负载池命中率 0，NodePool.Get 占 Queue_Put 窗口 cum 32.4%）。
+// getNodeLocked 从 freelist 弹出栈顶节点，栈空时新分配。
+// 调用方必须持有 q.lock。freelist 复用队列单锁，避免引入额外同步原语。
 func (q *queueImpl) getNodeLocked() *lst.Node {
 	if n := len(q.freelist); n > 0 {
 		node := q.freelist[n-1]
@@ -53,8 +49,7 @@ func (q *queueImpl) getNodeLocked() *lst.Node {
 	return lst.NewNode()
 }
 
-// putNodeLocked Reset 节点后压回 freelist；栈满时丢弃交 GC（有界容量防止
-// 常驻内存膨胀，丢弃节点已 Reset，不经 freelist 滞留用户值引用）。
+// putNodeLocked Reset 节点后压回 freelist，栈满时丢弃交 GC。
 // 调用方必须持有 q.lock。
 func (q *queueImpl) putNodeLocked(node *lst.Node) {
 	node.Reset()
@@ -107,11 +102,8 @@ func (q *queueImpl) ShutdownWithDrain(ctx context.Context) error {
 }
 
 // closeNow 执行关停清理，由 Shutdown 与 ShutdownWithDrain 共用。
-// 在队节点与 freelist 直接丢弃交 GC、不回收（原"锁外收集归还池"段删除）：
-// 本方法经 sync.Once 恰执行一次且 closed 已先置位，Put/Get/Done 各路径的
-// 锁内 closed 复查使其后取得锁的调用一律拒绝，freelist 永不再被消费——
-// 回收归还只是让死节点经 freelist 常驻（至多 nodeFreelistCap 个），
-// 丢弃更简单且释放内存；置 freelist=nil 同步解除底层数组引用。
+// closed 先置位后，后续 Put/Get/Done 锁内复查一律拒绝，freelist 不再被消费，
+// 直接丢弃交 GC 更简单且释放内存。
 func (q *queueImpl) closeNow() {
 
 	q.closed.Store(true)
@@ -243,13 +235,8 @@ func (q *queueImpl) notifyWaitersLocked() {
 }
 
 // Put 将元素入队。幂等模式通过 state 集合去重，处理中元素打挂起标记（Done 时重入队）；
-// 非幂等模式直接入队。锁内复查 closed/draining：本锁段与 isDrained 末次轮询经
-// 同一把锁串行化，凡在轮询放行之后取得锁的锁段必见 draining=true
-// （mutex happens-before），彻底关闭"锁外检查通过后停摆、drain 放行至
-// closeNow 窗口内偷渡入队、静默成功后被丢弃"的 TOCTOU 窗口。
-// 取节点在锁内完成（freelist 由 q.lock 保护，见 getNodeLocked）：拒绝路径
-// 不再产生"锁外取节点又归还"的往返；幂等分支仅在 idemAdded 时取节点，
-// 挂起/判重路径零节点操作。
+// 非幂等模式直接入队。锁内复查 closed/draining，与 isDrained 经同一把锁串行化，
+// 关闭 TOCTOU 窗口。
 func (q *queueImpl) Put(value any) error {
 
 	if q.IsClosed() || q.draining.Load() {
@@ -267,8 +254,7 @@ func (q *queueImpl) Put(value any) error {
 	}
 
 	if q.config.idempotent {
-		// putMark 单原语完成旧"processing.Contains 判定 + state.TryAdd
-		// 打标/判重"的组合簿记（默认路径合并为一次 map 读改写）。
+		// putMark 原子完成处理中判定 + state 打标/判重，单次 map 读改写。
 		switch q.idem.putMark(value) {
 		case idemPending:
 			// 元素处理中：已打挂起标记，真实重入队推迟到 Done 时完成。
@@ -296,17 +282,15 @@ func (q *queueImpl) Put(value any) error {
 	return nil
 }
 
-// popLocked 持锁弹出队首元素并完成配套簿记（幂等簿记搬运 / drainTracking 计数），
-// Get 与 GetWithContext 共享此路径。调用方负责锁内归还节点（putNodeLocked）
-// 与解锁后触发回调。
+// popLocked 弹出队首元素并完成配套簿记（幂等搬运 / inFlight 计数）。
+// 调用方须持有 q.lock，负责锁内归还节点与解锁后触发回调。
 func (q *queueImpl) popLocked() (front *lst.Node, value any) {
 
 	front = q.list.Pop().(*lst.Node)
 	value = front.Value
 
 	if q.config.idempotent {
-		// popTransfer 单原语完成旧"state.TryRemove + processing.TryAdd"
-		// 组合搬运（默认路径合并为一次 map 读改写）。
+		// popTransfer 原子完成 state 移除 + processing 添加，单次 map 读改写。
 		q.idem.popTransfer(value)
 	} else if q.trackInFlight {
 		q.inFlight.Add(1)
@@ -330,7 +314,7 @@ func (q *queueImpl) Get() (any, error) {
 	}
 
 	front, value := q.popLocked()
-	q.putNodeLocked(front) // 锁内归还节点：freelist 由 q.lock 保护，slice push 纳秒级，临界区增量可忽略
+	q.putNodeLocked(front) // 锁内归还节点
 
 	q.lock.Unlock()
 
@@ -408,27 +392,20 @@ func (q *queueImpl) Done(value any) {
 		q.lock.Lock()
 
 		// 锁内复查 closed：关停后不得重入队。
-		// 本段不得追加 draining 门控——drain 期间 Done 必须正常工作：
-		// 早退会使 processing 永不清空（drain 悬挂至超时）；跳过重入队会
-		// 静默丢弃 drain 前已接受（Put 返回 nil）的挂起标记元素。本路径
-		// 亦无丢失窗口：重入队以 doneClear 判定元素处理中为前提，与末次
-		// isDrained 经同一把锁串行化——放行后的锁段见 processing 已空，
-		// doneClear 必返回 idemNotProcessing；窗口内可补足 processing/list
-		// 的 Put 族路径均已被锁内 draining 复查拒绝。
+		// 本段不得追加 draining 门控——drain 期间 Done 必须正常工作，
+		// 否则 processing 永不清空或挂起标记元素被静默丢弃。
 		if q.closed.Load() {
 			q.lock.Unlock()
 			return
 		}
 
-		// doneClear 单原语完成旧"processing.TryRemove 判否 + state.Contains
-		// 挂起判定"的组合簿记（默认路径合并为一次 map 读改写）。
+		// doneClear 原子完成 processing 移除 + 挂起标记判定，单次 map 读改写。
 		switch q.idem.doneClear(value) {
 		case idemNotProcessing:
 			q.lock.Unlock() // 非处理中元素的 Done 为安全 no-op
 			return
 		case idemRequeue:
-			// 处理期间有挂起标记：重新入队并唤醒等待者。锁内取节点
-			// （freelist 由 q.lock 保护，本路径原本即持锁）。
+			// 处理期间有挂起标记：重新入队并唤醒等待者。
 			last := q.getNodeLocked()
 			last.Value = value
 			q.list.Push(last)

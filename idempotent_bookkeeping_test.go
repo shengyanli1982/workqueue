@@ -10,8 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// countingSet 包装 Set 实现并统计各方法调用次数，
-// 证明自定义 setCreator 路径（compatBookkeeping）实际使用注入的 Set。
+// countingSet 包装 Set 并统计调用次数，验证自定义 setCreator 路径。
 type countingSet struct {
 	inner          Set
 	addCalls       int
@@ -42,7 +41,7 @@ func (s *countingSet) List() []any { s.listCalls++; return s.inner.List() }
 func (s *countingSet) Len() int    { s.lenCalls++; return s.inner.Len() }
 func (s *countingSet) Cleanup()    { s.cleanupCalls++; s.inner.Cleanup() }
 
-// newCountingSetCreator 返回记录创建实例的自定义 setCreator。
+// newCountingSetCreator 返回自定义 setCreator 及其创建的实例。
 func newCountingSetCreator(created *int) (NewSetFunc, *[]*countingSet) {
 	instances := &[]*countingSet{}
 	return func() Set {
@@ -53,8 +52,7 @@ func newCountingSetCreator(created *int) (NewSetFunc, *[]*countingSet) {
 	}, instances
 }
 
-// TestIdempotent_DefaultUsesFastBookkeeping 默认配置走单 map 快速路径，
-// state/processing 字段为共享 FlagSet 的 Set 视图（派生队列兼容面）。
+// TestIdempotent_DefaultUsesFastBookkeeping 默认配置走单 map 快速路径。
 func TestIdempotent_DefaultUsesFastBookkeeping(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 	impl := q.(*queueImpl)
@@ -64,8 +62,7 @@ func TestIdempotent_DefaultUsesFastBookkeeping(t *testing.T) {
 	assert.IsType(t, flagProcessingView{}, impl.processing)
 }
 
-// TestIdempotent_NilSetCreatorFallsBackToFast WithSetCreator(nil) 经配置
-// 归一化回落默认构造器，快速路径恢复。
+// TestIdempotent_NilSetCreatorFallsBackToFast WithSetCreator(nil) 回落快速路径。
 func TestIdempotent_NilSetCreatorFallsBackToFast(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent().WithSetCreator(nil))
 	impl := q.(*queueImpl)
@@ -78,9 +75,8 @@ func TestIdempotent_NilSetCreatorFallsBackToFast(t *testing.T) {
 	q.Done(v)
 }
 
-// TestIdempotent_CustomSetCreator_UsedAndSemanticsPreserved 验证公共契约红线：
-// 用户注入 setCreator 时幂等簿记实际使用其 Set 实现（双实例），
-// InFlight 返回自定义 processing Set 的 List 内容，挂起重入队语义不变。
+// TestIdempotent_CustomSetCreator_UsedAndSemanticsPreserved 自定义 setCreator
+// 实际被使用，幂等语义保持不变。
 func TestIdempotent_CustomSetCreator_UsedAndSemanticsPreserved(t *testing.T) {
 	created := 0
 	creator, instances := newCountingSetCreator(&created)
@@ -88,40 +84,40 @@ func TestIdempotent_CustomSetCreator_UsedAndSemanticsPreserved(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent().WithSetCreator(creator))
 	impl := q.(*queueImpl)
 
-	assert.Equal(t, 2, created, "state 与 processing 双 Set 均须经自定义构造器创建")
+	assert.Equal(t, 2, created, "state 与 processing 均须自定义构造器创建")
 	assert.IsType(t, compatBookkeeping{}, impl.idem)
 
 	stateSet := (*instances)[0]
 	procSet := (*instances)[1]
 
-	// Put：state.TryAdd 被实际调用。
+	// Put 验证 state.TryAdd 被调用。
 	require.NoError(t, q.Put("job"))
 	assert.Positive(t, stateSet.tryAddCalls)
 
-	// Get：state.TryRemove + processing.TryAdd 被实际调用。
+	// Get 验证 state.TryRemove + processing.TryAdd 被调用。
 	v, err := q.Get()
 	require.NoError(t, err)
 	assert.Equal(t, "job", v)
 	assert.Positive(t, stateSet.tryRemoveCalls)
 	assert.Positive(t, procSet.tryAddCalls)
 
-	// InFlight 返回自定义 processing Set 的 List()。
+	// InFlight 返回 processing Set 的 List()。
 	iq := q.(InFlightQueue)
 	assert.Equal(t, []any{"job"}, iq.InFlight())
 	assert.Positive(t, procSet.listCalls)
 
-	// 处理中 Put：挂起标记经 state.TryAdd（返回值忽略），不重复入队。
+	// 处理中 Put 打挂起标记。
 	require.NoError(t, q.Put("job"))
-	assert.Equal(t, 0, q.Len(), "挂起标记不产生立即可消费项")
+	assert.Equal(t, 0, q.Len(), "挂起标记不入队")
 
-	// Done：processing.TryRemove 判否路径 + state.Contains 挂起判定 → 重入队。
+	// Done 触发重入队。
 	q.Done(v)
 	assert.Positive(t, procSet.tryRemoveCalls)
 	assert.Positive(t, stateSet.containsCalls)
-	assert.Equal(t, 1, q.Len(), "挂起标记经 Done 重入队")
+	assert.Equal(t, 1, q.Len(), "Done 重入队")
 	assert.Empty(t, iq.InFlight())
 
-	// 再消费 + Done（无挂起）→ 完全清理；重复 Done 为 no-op。
+	// 再消费 + Done 完全清理。
 	v2, err := q.Get()
 	require.NoError(t, err)
 	q.Done(v2)
@@ -130,14 +126,13 @@ func TestIdempotent_CustomSetCreator_UsedAndSemanticsPreserved(t *testing.T) {
 	assert.Equal(t, 0, impl.processing.Len())
 	assert.Equal(t, 0, impl.state.Len())
 
-	// Shutdown 经自定义 Set 的 Cleanup。
+	// Shutdown 调用 Cleanup。
 	q.Shutdown()
 	assert.Positive(t, stateSet.cleanupCalls)
 	assert.Positive(t, procSet.cleanupCalls)
 }
 
-// TestIdempotent_CustomSetCreator_DuplicateAndDrain 自定义路径的判重与
-// drain 判定（isDrained 走 processing.Len()）行为不变。
+// TestIdempotent_CustomSetCreator_DuplicateAndDrain 自定义路径判重与 drain 行为不变。
 func TestIdempotent_CustomSetCreator_DuplicateAndDrain(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent().
 		WithSetCreator(func() Set { return set.New() }))
@@ -148,19 +143,19 @@ func TestIdempotent_CustomSetCreator_DuplicateAndDrain(t *testing.T) {
 	_, err := q.Get()
 	require.NoError(t, err)
 
-	// v 处理中：drain 不满足，超时返回 ctx 错误。
+	// 处理中 drain 不满足。
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	assert.ErrorIs(t, q.(DrainableQueue).ShutdownWithDrain(ctx), context.DeadlineExceeded)
 }
 
-// idemOp 等价性测试的单个操作。
+// idemOp 等价性测试的操作。
 type idemOp struct {
 	kind  string // put / get / done / drainCheck
 	value any
 }
 
-// assertIdemSnapshotEqual 对比 fast/compat 两队列的可观测状态。
+// assertIdemSnapshotEqual 对比 fast/compat 两队列状态一致。
 func assertIdemSnapshotEqual(t *testing.T, fastQ, compatQ Queue, step string) {
 	t.Helper()
 
@@ -176,11 +171,11 @@ func assertIdemSnapshotEqual(t *testing.T, fastQ, compatQ Queue, step string) {
 		compatQ.(InFlightQueue).InFlight(), step+": InFlight")
 }
 
-// TestIdempotent_FastCompat_Equivalence fast（默认单 map）与 compat（自定义
-// 双 Set）两实现按相同操作序列推进，每步对比全部可观测状态。
+// TestIdempotent_FastCompat_Equivalence fast 与 compat 两实现按相同操作序列推进，
+// 每步对比全部可观测状态。
 func TestIdempotent_FastCompat_Equivalence(t *testing.T) {
 	scenarios := map[string][]idemOp{
-		"基础周期": {
+		"basic cycle": {
 			{kind: "put", value: "a"},
 			{kind: "put", value: "b"},
 			{kind: "get"},
@@ -188,7 +183,7 @@ func TestIdempotent_FastCompat_Equivalence(t *testing.T) {
 			{kind: "get"},
 			{kind: "doneLast"},
 		},
-		"挂起重入队": {
+		"pending requeue": {
 			{kind: "put", value: "a"},
 			{kind: "get"},
 			{kind: "put", value: "a"}, // 处理中 Put → 挂起
@@ -197,7 +192,7 @@ func TestIdempotent_FastCompat_Equivalence(t *testing.T) {
 			{kind: "get"},
 			{kind: "doneLast"},
 		},
-		"重复判定": {
+		"dedup": {
 			{kind: "put", value: "a"},
 			{kind: "put", value: "a"}, // dup
 			{kind: "get"},
@@ -208,7 +203,7 @@ func TestIdempotent_FastCompat_Equivalence(t *testing.T) {
 			{kind: "doneLast"},
 			{kind: "doneLast"}, // no-op
 		},
-		"混合类型退化": {
+		"mixed types": {
 			{kind: "put", value: "str"},
 			{kind: "put", value: 42},
 			{kind: "put", value: int64(7)},
@@ -220,7 +215,7 @@ func TestIdempotent_FastCompat_Equivalence(t *testing.T) {
 			{kind: "doneLast"},
 			{kind: "doneLast"},
 		},
-		"空队列操作": {
+		"empty queue": {
 			{kind: "get"},      // 空 → ErrQueueIsEmpty
 			{kind: "doneLast"}, // nil Done no-op 路径由 put 前置值兜底
 			{kind: "put", value: "x"},
@@ -244,12 +239,12 @@ func TestIdempotent_FastCompat_Equivalence(t *testing.T) {
 				case "put":
 					errF := fastQ.Put(op.value)
 					errC := compatQ.Put(op.value)
-					assert.Equal(t, errC, errF, step+": Put 错误一致")
+					assert.Equal(t, errC, errF, step+": Put error")
 				case "get":
 					vF, errF := fastQ.Get()
 					vC, errC := compatQ.Get()
-					assert.Equal(t, errC, errF, step+": Get 错误一致")
-					assert.Equal(t, vC, vF, step+": Get 值一致")
+					assert.Equal(t, errC, errF, step+": Get error")
+					assert.Equal(t, vC, vF, step+": Get value")
 					lastF, lastC = vF, vC
 				case "doneLast":
 					fastQ.Done(lastF)
@@ -261,36 +256,34 @@ func TestIdempotent_FastCompat_Equivalence(t *testing.T) {
 	}
 }
 
-// TestIdempotent_FastPath_DequeViewCombination 默认快速路径下 deque 直接访问
-// q.state/q.processing 视图的组合簿记（PutFront/GetBack 镜像路径）正确。
+// TestIdempotent_FastPath_DequeViewCombination 快速路径下 Deque 视图组合正确。
 func TestIdempotent_FastPath_DequeViewCombination(t *testing.T) {
 	q := NewDeque(NewQueueConfig().WithValueIdempotent())
 	defer q.Shutdown()
 
 	require.NoError(t, q.Put("a"))
-	require.NoError(t, q.PutFront("b")) // b 插队首
+	require.NoError(t, q.PutFront("b"))
 	assert.ErrorIs(t, q.PutFront("a"), ErrElementAlreadyExist)
 
-	v, err := q.GetBack() // 队尾弹出 a
+	v, err := q.GetBack()
 	require.NoError(t, err)
 	assert.Equal(t, "a", v)
 
-	// a 处理中：PutFront 打挂起标记，Done 重入队至队尾。
+	// a 处理中，PutFront 打挂起标记。
 	require.NoError(t, q.PutFront("a"))
 	assert.Equal(t, 1, q.Len())
 	q.Done(v)
 	assert.Equal(t, 2, q.Len())
 	assert.Equal(t, []any{"b", "a"}, q.Values())
 
-	// 簿记视图一致性：state = {b, a}，processing 空。
+	// 簿记视图一致性。
 	impl := q.(*doubleEndedQueueImpl)
 	assert.ElementsMatch(t, []any{"b", "a"}, impl.state.List())
 	assert.Equal(t, 0, impl.processing.Len())
 }
 
-// TestIdempotent_FastPath_ParkingLotViewCombination 默认快速路径下停车场
-// Park（processing.TryRemove + state.TryRemove 分步清位）与 Unpark
-// （state.TryAdd 重建）经视图组合后单区域不变量保持。
+// TestIdempotent_FastPath_ParkingLotViewCombination 快速路径下 ParkingLot
+// Park/Unpark 经视图组合后单区域不变量保持。
 func TestIdempotent_FastPath_ParkingLotViewCombination(t *testing.T) {
 	config := NewParkingLotQueueConfig()
 	config.WithValueIdempotent()
@@ -301,24 +294,24 @@ func TestIdempotent_FastPath_ParkingLotViewCombination(t *testing.T) {
 	v, err := q.Get()
 	require.NoError(t, err)
 
-	// 处理中 Put 打挂起标记，Park 清除挂起（防双区域表示）。
+	// 处理中 Put 打挂起标记，Park 清除挂起。
 	require.NoError(t, q.Put("a"))
 	require.NoError(t, q.Park(v))
 
 	impl := q.(*parkingLotQueueImpl)
-	assert.Equal(t, 0, impl.state.Len(), "Park 后主队列簿记清空")
+	assert.Equal(t, 0, impl.state.Len(), "Park 后簿记清空")
 	assert.Equal(t, 0, impl.processing.Len())
 	assert.Equal(t, 1, impl.LenParked())
 
-	// parked 期间同值 Put 被 parkedSet 拦截。
+	// parked 期间同值 Put 被拒绝。
 	assert.ErrorIs(t, q.Put("a"), ErrElementAlreadyExist)
 
-	// Unpark 重建 state 条目并搬回主队列。
+	// Unpark 重建 state 并搬回主队列。
 	assert.True(t, q.Unpark("a"))
 	assert.Equal(t, 1, q.Len())
 	assert.Equal(t, 1, impl.state.Len())
 
-	// 再消费并 Done：完全清理。
+	// 再消费 + Done 完全清理。
 	v2, err := q.Get()
 	require.NoError(t, err)
 	assert.Equal(t, "a", v2)

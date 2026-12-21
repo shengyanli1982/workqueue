@@ -7,13 +7,13 @@ import (
 	lst "github.com/shengyanli1982/workqueue/v2/internal/container/list"
 )
 
-// FNV-1a（64 位）哈希常量：内联计算避免 hash.Hash 接口分配。
+// FNV-1a（64 位）哈希常量。
 const (
 	fnvOffset64 = uint64(14695981039346656037)
 	fnvPrime64  = uint64(1099511628211)
 )
 
-// fairLane 计算 key 的 lane 下标：内联 FNV-1a 哈希 + 掩码定位，零分配。
+// fairLane 计算 key 的 lane 下标：FNV-1a 哈希 + 掩码定位。
 // lanes 必须为 2 的幂（isFairQueueConfigEffective 已保证向上取整）。
 func fairLane(key string, lanes int) int {
 	h := fnvOffset64
@@ -24,9 +24,8 @@ func fairLane(key string, lanes int) int {
 	return int(h & uint64(lanes-1))
 }
 
-// mix64 将 64 位输入混合为分布均匀的哈希值（splitmix64 终结器：两轮奇数乘
-// 加三轮异或右移，雪崩特性保证低位掩码取 lane 不出现退化分布）。
-// 服务 fairValueLane 的固定宽度数值直哈，与 fairLane 的字符串 FNV 并存。
+// mix64 将 64 位输入混合为分布均匀的哈希值（splitmix64 终结器），
+// 保证低位掩码取 lane 不出现退化分布。服务 fairValueLane 的数值直哈路径。
 func mix64(x uint64) uint64 {
 	x ^= x >> 33
 	x *= 0xff51afd7ed558ccd
@@ -36,12 +35,9 @@ func mix64(x uint64) uint64 {
 	return x
 }
 
-// fairValueLane 默认 keyFunc 的直哈快路径：对常见基本类型免字符串化直接哈希
-// 定位 lane——整型/uintptr 取位模式经 mix64，浮点取 IEEE 位模式经 mix64，
-// bool 以 0/1 经 mix64，string 复用 fairLane 的 FNV-1a，全程零分配零格式化。
+// fairValueLane 默认 keyFunc 的直哈快路径：对常见基本类型免字符串化直接哈希定位 lane。
 // 直哈结果与字符串化 FNV 无一致性要求（key 用后即弃），仅保证同值恒同 lane
-// 且分布均匀；类型未覆盖时返回 ok=false，由调用方回退 keyFunc 字符串路径
-// （路由契约不变）。
+// 且分布均匀；类型未覆盖时返回 ok=false，由调用方回退 keyFunc 字符串路径。
 func fairValueLane(value any, lanes int) (lane int, ok bool) {
 	var h uint64
 	switch v := value.(type) {
@@ -86,23 +82,17 @@ func fairValueLane(value any, lanes int) (lane int, ok bool) {
 }
 
 // isDefaultKeyFunc 判定 keyFunc 是否为 defaultRetryKeyFunc 的同一函数值。
-// Go 函数值仅可与 nil 比较，故经 reflect 比较代码指针；仅在容器构造期调用
-// 一次，不进入 Push 热路径。
+// Go 函数值仅可与 nil 比较，故经 reflect 比较代码指针。
 func isDefaultKeyFunc(fn FairKeyFunc) bool {
 	return fn != nil && reflect.ValueOf(fn).Pointer() == reflect.ValueOf(defaultRetryKeyFunc).Pointer()
 }
 
-// wrapFairList 公平调度容器，实现 container 接口（放置本文件的先例为 circularList）。
+// wrapFairList 公平调度容器，实现 container 接口。
 // lanes 为固定数量（2 的幂）的 FIFO 子链表，元素按 key 哈希落入 lane：
 // 同 lane 内 FIFO，Pop 跨 lane 轮询（round-robin），单一 key 洪泛无法独占出队带宽。
 // active 为活跃 lane 环（仅含非空 lane 的下标，环序即服务序），cursor 为环中
-// 下一个服务位置；lane 由空转非空时挂入环尾，弹空时摘除，环不变量保证
-// active[cursor] 恒为非空 lane。
+// 下一个服务位置；lane 由空转非空时挂入环尾，弹空时摘除。
 // 与 queueImpl 共用一把锁，所有方法在持锁临界区内被串行调用，无需额外同步。
-// keyFunc 在锁内执行（Push 位于 Put/Done 重入队的临界区内），契约见 FairKeyFunc；
-// 默认 keyFunc 时常见基本类型经直哈快路径定位 lane（零分配零格式化，见
-// fairValueLane），未覆盖类型仍走 fmt.Sprintf("%T:%#v") 反射格式化，
-// 复杂值高并发场景必须自定义（警示见 FairKeyFunc/NewFairQueue）。
 type wrapFairList struct {
 	lanes   []*lst.List
 	active  []int // 非空 lane 下标环（环序即服务序）
@@ -125,13 +115,13 @@ func newWrapFairList(keyFunc FairKeyFunc, lanes int) *wrapFairList {
 	}
 }
 
-// Push 将节点按 key 路由到所属 lane 尾部（同 lane FIFO）；
+// Push 将节点按 key 路由到所属 lane 尾部（同 lane FIFO）。
 // lane 由空转非空时挂入活跃环，等待轮询服务。
 func (f *wrapFairList) Push(value any) {
 	node := value.(*lst.Node)
 
-	// 默认 keyFunc 且值为常见基本类型：直哈定位 lane（锁内零分配零格式化）；
-	// 自定义 keyFunc 或类型未覆盖时回退 keyFunc 字符串路径（路由契约不变）。
+	// 默认 keyFunc 且值为常见基本类型：直哈定位 lane；
+	// 自定义 keyFunc 或类型未覆盖时回退 keyFunc 字符串路径。
 	lane, fast := 0, false
 	if f.fastKey {
 		lane, fast = fairValueLane(node.Value, len(f.lanes))
@@ -148,10 +138,9 @@ func (f *wrapFairList) Push(value any) {
 	f.total++
 }
 
-// Pop 自 cursor 起服务活跃环中的 lane：弹出其队首节点，严格轮询——
+// Pop 自 cursor 起服务活跃环中的 lane：弹出其队首节点，严格轮询。
 // lane 弹空则摘环（cursor 原位自然指向下一 lane），否则 cursor 后移一位。
-// 环空返回 nil：调用侧（queueImpl.Get/popLocked）在同一把锁内先经 Len()>0
-// 判定，环不变量（total>0 ⇔ 环非空）保证该分支实际不可达。
+// 环空返回 nil（调用侧先经 Len()>0 判定，该分支实际不可达）。
 func (f *wrapFairList) Pop() any {
 	if len(f.active) == 0 {
 		return nil
@@ -212,7 +201,7 @@ func (f *wrapFairList) Len() int64 {
 }
 
 // Cleanup 清空全部 lane 与活跃环，重置为空状态。节点本身不在此释放，
-// 由调用方（closeNow）统一丢弃交 GC（丢弃论证见 queueImpl.closeNow）。
+// 由调用方统一处理。
 func (f *wrapFairList) Cleanup() {
 	for _, l := range f.lanes {
 		l.Cleanup()
@@ -224,16 +213,11 @@ func (f *wrapFairList) Cleanup() {
 
 // NewFairQueue 创建公平队列：按 key 划分 lane，同 key FIFO、跨 key round-robin，
 // 防止单一 key 洪泛饿死其他 key；key 数超过 lane 数时同桶退化 FIFO。
-// 复用 newQueue 与基础 queueImpl，仅将容器替换为 wrapFairList，
-// 幂等簿记、阻塞消费与优雅关停能力全量继承（WithValueIdempotent 正常支持）。
-// 回调复用 QueueCallback，无独立扩展。
+// 幂等簿记、阻塞消费与优雅关停能力全量继承。
 //
-// 警示：keyFunc 在队列锁内执行（Put/Done 重入队临界区）。默认 keyFunc 下
-// 常见基本类型（整型/浮点/bool/string）经直哈快路径零分配定位 lane（见
-// fairValueLane）；其余类型（struct/指针/slice 等）仍走
-// fmt.Sprintf("%T:%#v") 反射格式化，显著放大临界区，此类值必须
-// 经 WithKeyFunc 自定义廉价实现，禁止在高并发热路径使用默认配置
-// （契约与详细警示见 FairKeyFunc）。
+// 警示：keyFunc 在队列锁内执行。默认 keyFunc 下常见基本类型经直哈快路径定位 lane
+// （见 fairValueLane）；其余类型仍走反射格式化，高并发场景必须经 WithKeyFunc
+// 自定义廉价实现（契约与详细警示见 FairKeyFunc）。
 func NewFairQueue(config *FairQueueConfig) FairQueue {
 	config = isFairQueueConfigEffective(config)
 

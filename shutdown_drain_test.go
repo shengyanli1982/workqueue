@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// drainableOf 断言队列实现 DrainableQueue。
+// 断言队列实现 DrainableQueue 接口。
 func drainableOf(t *testing.T, q Queue) DrainableQueue {
 	t.Helper()
 
@@ -21,7 +21,7 @@ func drainableOf(t *testing.T, q Queue) DrainableQueue {
 	return dq
 }
 
-// consumeUntilClosed 持续消费并 Done，直到队列关闭，返回消费计数。
+// 持续消费并 Done 直到队列关闭。
 func consumeUntilClosed(q Queue, consumed *atomic.Int64) {
 	for {
 		v, err := q.Get()
@@ -37,7 +37,7 @@ func consumeUntilClosed(q Queue, consumed *atomic.Int64) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_Idempotent_ZeroLoss 幂等模式 drain 零丢失。
+// 幂等模式 drain 零丢失。
 func TestQueueImpl_ShutdownWithDrain_Idempotent_ZeroLoss(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 
@@ -94,7 +94,7 @@ func TestQueueImpl_ShutdownWithDrain_Idempotent_ZeroLoss(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_DrainTracking_ZeroLoss 非幂等 + drainTracking 零丢失。
+// 非幂等 + drainTracking 模式 drain 零丢失。
 func TestQueueImpl_ShutdownWithDrain_DrainTracking_ZeroLoss(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithDrainTracking())
 
@@ -148,7 +148,7 @@ func TestQueueImpl_ShutdownWithDrain_DrainTracking_ZeroLoss(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_Timeout R5：无消费者时 drain 超时强制关闭。
+// 无消费者时 drain 超时强制关闭。
 func TestQueueImpl_ShutdownWithDrain_Timeout(t *testing.T) {
 	q := NewQueue(nil)
 	for i := 0; i < 5; i++ {
@@ -181,7 +181,7 @@ func TestQueueImpl_ShutdownWithDrain_Timeout(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_Canceled 主动取消返回 context.Canceled。
+// 主动取消 drain 返回 context.Canceled。
 func TestQueueImpl_ShutdownWithDrain_Canceled(t *testing.T) {
 	q := NewQueue(nil)
 	if err := q.Put(1); err != nil {
@@ -212,7 +212,7 @@ func TestQueueImpl_ShutdownWithDrain_Canceled(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_DrainSemantics drain 期间 Put 被拒绝，Get/Done 正常。
+// drain 期间 Put 被拒绝，Get/Done 正常。
 func TestQueueImpl_ShutdownWithDrain_DrainSemantics(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 	if err := q.Put(1); err != nil {
@@ -278,7 +278,7 @@ func TestQueueImpl_ShutdownWithDrain_DrainSemantics(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_NoTrackingInFlightUnknown 无 tracking 时 drain 仅等在队项清空。
+// 无 tracking 时 drain 仅等在队项清空。
 func TestQueueImpl_ShutdownWithDrain_NoTrackingInFlightUnknown(t *testing.T) {
 	q := NewQueue(nil)
 	if err := q.Put(1); err != nil {
@@ -300,7 +300,7 @@ func TestQueueImpl_ShutdownWithDrain_NoTrackingInFlightUnknown(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_ConcurrentShutdown Shutdown 与 drain 并发交错。
+// Shutdown 与 ShutdownWithDrain 并发交错。
 func TestQueueImpl_ShutdownWithDrain_ConcurrentShutdown(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		q := NewQueue(NewQueueConfig().WithValueIdempotent())
@@ -331,7 +331,7 @@ func TestQueueImpl_ShutdownWithDrain_ConcurrentShutdown(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_AfterShutdown Shutdown 后 drain 直接返回 nil。
+// Shutdown 后调用 drain 直接返回 nil。
 func TestQueueImpl_ShutdownWithDrain_AfterShutdown(t *testing.T) {
 	q := NewQueue(nil)
 	if err := q.Put(1); err != nil {
@@ -344,7 +344,7 @@ func TestQueueImpl_ShutdownWithDrain_AfterShutdown(t *testing.T) {
 	}
 }
 
-// TestQueueImpl_ShutdownWithDrain_EmptyQueue 覆盖空队列 drain 立即完成。
+// 空队列 drain 立即完成。
 func TestQueueImpl_ShutdownWithDrain_EmptyQueue(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 

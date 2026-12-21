@@ -90,26 +90,23 @@ func TestBoundedBlockingQueue_GetWithContext_ReleasesSlotOnGetError(t *testing.T
 	<-q.slots
 	q.items <- struct{}{}
 
-	// G3 契约：阻塞消费永不返回 ErrQueueIsEmpty——令牌与元素配对下该窗口
-	// 仅存在于关停竞态，透传的空队列错误对齐为 ErrQueueIsClosed。
+	// 阻塞消费在关停竞态下应将 ErrQueueIsEmpty 对齐为 ErrQueueIsClosed。
 	_, err := q.GetWithContext(context.Background())
 	assert.ErrorIs(t, err, ErrQueueIsClosed)
 
-	// 本测试的核心意图不变：错误路径必须释放槽位，后续容量 1 的入队不阻塞。
+	// 错误路径必须释放槽位，后续入队不阻塞。
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	assert.NoError(t, q.PutWithContext(ctx, "ok"))
 }
 
-// TestBoundedBlockingQueue_Get_AlignsEmptyToClosed 钉住 P1-2 修复：阻塞 Get()
-// 入口与 GetWithContext 语义对齐（G3 契约：阻塞消费永不返回 ErrQueueIsEmpty）。
-// items 令牌已就绪而内层为空的关停竞态窗口下，透传的 ErrQueueIsEmpty 必须对齐为
-// ErrQueueIsClosed，且槽位照常释放。修复前 Get() 原样透传 ErrQueueIsEmpty（RED）。
+// TestBoundedBlockingQueue_Get_AlignsEmptyToClosed 验证阻塞 Get() 与 GetWithContext
+// 语义对齐：关停竞态下 ErrQueueIsEmpty 应对齐为 ErrQueueIsClosed，槽位正常释放。
 func TestBoundedBlockingQueue_Get_AlignsEmptyToClosed(t *testing.T) {
 	q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(1)).(*boundedBlockingQueueImpl)
 	defer q.Shutdown()
 
-	// 模拟异常路径（与 GetWithContext 对齐测试同构造）：items 信号已就绪，但底层队列为空。
+	// 模拟异常路径：items 信号已就绪，但底层队列为空。
 	<-q.slots
 	q.items <- struct{}{}
 
@@ -122,12 +119,8 @@ func TestBoundedBlockingQueue_Get_AlignsEmptyToClosed(t *testing.T) {
 	assert.NoError(t, q.PutWithContext(ctx, "ok"))
 }
 
-// TestBoundedBlockingQueue_RejectsIdempotentConfig 钉住 P0 修复：幂等配置必须在
-// 构造时 fail-fast（panic）。修复前该组合确定性挂死（单线程可复现）：
-// Put(v)→Get()→Put(v) 打挂起标记（内层 list 仍空但 bounded 层已发 items 信号）
-// →Get() 吞掉信号返回 ErrQueueIsEmpty→Done(v) 内层重入队 list=[v]，而 bounded
-// 层无 Done 覆写、无人补发 items 信号→此后 Get 永久阻塞而 Len()==1。
-// 根因：双 channel 信号与内层元素的 1:1 配对假设被幂等挂起标记/Done 重入队破坏。
+// TestBoundedBlockingQueue_RejectsIdempotentConfig 验证幂等配置在构造时 fail-fast（panic）：
+// 幂等挂起标记与 Done 重入队破坏了双 channel 信号与内层元素的 1:1 配对，会导致 Get 永久阻塞。
 func TestBoundedBlockingQueue_RejectsIdempotentConfig(t *testing.T) {
 	config := NewBoundedBlockingQueueConfig().WithCapacity(8)
 	config.WithValueIdempotent()
@@ -142,20 +135,16 @@ func TestBoundedBlockingQueue_RejectsIdempotentConfig(t *testing.T) {
 	)
 }
 
-// TestBoundedBlockingQueue_ConcurrentPutShutdown_RejectAfterClose 为 #6(P2) 钉住测试：
-// 并发 Put/PutWithContext + Shutdown 压力（-race 运行），断言：
-//   - 运行期间 Put 只可能返回 nil 或 ErrQueueIsClosed（不透传其他错误）；
-//   - Shutdown 返回后，所有 Put/PutWithContext 必须返回 ErrQueueIsClosed 而非 nil。
-//
-// Shutdown 本身允许丢弃已入队元素，故不断言丢失为零；本修复在获取槽位后复查
-// IsClosed，提前拒绝关停后的入队，缩小“Put 成功后元素被静默丢弃”的窗口。
+// TestBoundedBlockingQueue_ConcurrentPutShutdown_RejectAfterClose 并发 Put + Shutdown 压力测试（-race）：
+//   - 运行期间 Put 只返回 nil 或 ErrQueueIsClosed；
+//   - Shutdown 后所有 Put 必须返回 ErrQueueIsClosed。
 func TestBoundedBlockingQueue_ConcurrentPutShutdown_RejectAfterClose(t *testing.T) {
 	const rounds = 50
 	for r := 0; r < rounds; r++ {
 		q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(4))
 
 		var wg sync.WaitGroup
-		// 生产者持续 Put 直到观察到关停错误，保证与 Shutdown 存在真实并发重叠。
+		// 生产者持续 Put 直到观察到关停错误。
 		for i := 0; i < 8; i++ {
 			wg.Add(1)
 			go func(id int) {
@@ -177,7 +166,7 @@ func TestBoundedBlockingQueue_ConcurrentPutShutdown_RejectAfterClose(t *testing.
 				}
 			}(i)
 		}
-		// 消费者加速槽位周转，触发 Get 后 releaseSlot 回填 slots 的路径。
+		// 消费者加速槽位周转。
 		for i := 0; i < 2; i++ {
 			wg.Add(1)
 			go func() {
@@ -190,7 +179,7 @@ func TestBoundedBlockingQueue_ConcurrentPutShutdown_RejectAfterClose(t *testing.
 			}()
 		}
 
-		// 变化关停相位，覆盖“select 阻塞中 / 刚通过 select / 复查点前后”等交错。
+		// 变化关停相位，覆盖不同交错时序。
 		time.Sleep(time.Duration(r%5) * time.Millisecond)
 		q.Shutdown()
 		wg.Wait()
@@ -204,17 +193,15 @@ func TestBoundedBlockingQueue_ConcurrentPutShutdown_RejectAfterClose(t *testing.
 	}
 }
 
-// TestBoundedBlockingQueue_FastPath_BlockedWakeupByShutdown 钉住快速通道不丢唤醒：
-// 快速通道 miss（队列满/空）后落回的阻塞 select 必须仍被 Shutdown 唤醒。
-// 若落回路径遗漏 closed case，goroutine 将永久阻塞，由超时分支 FAIL 暴露。
+// TestBoundedBlockingQueue_FastPath_BlockedWakeupByShutdown 验证快速通道 miss 后落回的阻塞 select 仍被 Shutdown 唤醒，不丢唤醒。
 func TestBoundedBlockingQueue_FastPath_BlockedWakeupByShutdown(t *testing.T) {
 	t.Run("PutBlockedOnFullQueue", func(t *testing.T) {
 		q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(1))
-		assert.NoError(t, q.Put("fill")) // 占满唯一槽位，后续 Put 快速通道必 miss
+		assert.NoError(t, q.Put("fill")) // 占满槽位，后续 Put 快速通道 miss
 
 		errc := make(chan error, 1)
 		go func() { errc <- q.Put("blocked") }()
-		time.Sleep(20 * time.Millisecond) // 确保 goroutine 已落回阻塞 select
+		time.Sleep(20 * time.Millisecond) // 确保 goroutine 已进入阻塞 select
 
 		q.Shutdown()
 		select {
@@ -230,7 +217,7 @@ func TestBoundedBlockingQueue_FastPath_BlockedWakeupByShutdown(t *testing.T) {
 
 		errc := make(chan error, 1)
 		go func() { _, err := q.Get(); errc <- err }()
-		time.Sleep(20 * time.Millisecond) // 确保 goroutine 已落回阻塞 select
+		time.Sleep(20 * time.Millisecond) // 确保 goroutine 已进入阻塞 select
 
 		q.Shutdown()
 		select {
@@ -242,15 +229,12 @@ func TestBoundedBlockingQueue_FastPath_BlockedWakeupByShutdown(t *testing.T) {
 	})
 }
 
-// TestBoundedBlockingQueue_FastPath_CtxCancelPriority 钉住 ctx 变体快速通道的
-// 取消优先语义：ctx 已取消时，即便 items/slots 令牌就绪（快速通道可命中），
-// 也必须确定性返回 ctx.Err()。原三路 select 在 ctx.Done 与令牌 case 同时就绪
-// 时随机二选一，返回 ctx.Err() 本就是合法结果，此处仅将其确定化。
+// TestBoundedBlockingQueue_FastPath_CtxCancelPriority 验证 ctx 已取消时，即便令牌就绪也必须确定性返回 ctx.Err()。
 func TestBoundedBlockingQueue_FastPath_CtxCancelPriority(t *testing.T) {
 	q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(1))
 	defer q.Shutdown()
 
-	assert.NoError(t, q.Put("v")) // items 令牌就绪，快速通道本可直接命中
+	assert.NoError(t, q.Put("v")) // items 令牌就绪
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -258,19 +242,17 @@ func TestBoundedBlockingQueue_FastPath_CtxCancelPriority(t *testing.T) {
 	_, err := q.GetWithContext(ctx)
 	assert.ErrorIs(t, err, context.Canceled)
 
-	err = q.PutWithContext(ctx, "x") // 容量 1 已满，无论快慢路径都须返回取消错误
+	err = q.PutWithContext(ctx, "x") // 容量已满，应返回取消错误
 	assert.ErrorIs(t, err, context.Canceled)
 
-	// 令牌未被取消路径消耗：新 ctx 仍可正常取出元素。
+	// 令牌未被取消路径消耗，新 ctx 仍可正常取出。
 	v, err := q.GetWithContext(context.Background())
 	assert.NoError(t, err)
 	assert.Equal(t, "v", v)
 }
 
-// TestBoundedBlockingQueue_FastPath_TokenConservation 钉住快速通道令牌守恒：
-// 并发 Put/Get 压力（混合快/慢路径、ctx 与非 ctx 入口）静默后，
-// slots+items 令牌总数必须恒等于容量（1:1 配对不泄漏、不重复），
-// 且消费到的元素与生产投入完全一致（不丢元素、不重复投递）。
+// TestBoundedBlockingQueue_FastPath_TokenConservation 验证并发压力下令牌守恒：
+// slots+items 总数恒等于容量，元素不丢不重。
 func TestBoundedBlockingQueue_FastPath_TokenConservation(t *testing.T) {
 	const (
 		capacity    = 8
@@ -327,17 +309,16 @@ func TestBoundedBlockingQueue_FastPath_TokenConservation(t *testing.T) {
 	}
 	wg.Wait()
 
-	// 静默后令牌守恒：slots + items == capacity，且队内元素与 items 信号 1:1。
+	// 令牌守恒：slots + items == capacity，队内元素与 items 信号 1:1。
 	assert.Equal(t, capacity, len(q.slots)+len(q.items), "token conservation broken")
 	assert.Equal(t, len(q.items), q.Queue.Len(), "items tokens must pair with inner elements")
 	assert.Equal(t, putSum.Load(), getSum.Load(), "element loss or duplication detected")
 }
 
-// TestBoundedBlockingQueue_FastPath_ConcurrentShutdownDrain 钉住快速通道与
-// drain 并发（-race 运行）：
-//   - ShutdownWithDrain 完成后（drainDone 已置位），任何 Put 不得再成功；
-//   - 所有 Get 只返回值或 ErrQueueIsClosed，消费总数不超过生产成功总数；
-//   - closeNow 后所有阻塞 goroutine 必须被唤醒（wg.Wait 超时即 FAIL）。
+// TestBoundedBlockingQueue_FastPath_ConcurrentShutdownDrain 快速通道与 drain 并发测试（-race）：
+//   - ShutdownWithDrain 后 Put 不得再成功；
+//   - Get 只返回值或 ErrQueueIsClosed；
+//   - 关停后所有 goroutine 必须被唤醒。
 func TestBoundedBlockingQueue_FastPath_ConcurrentShutdownDrain(t *testing.T) {
 	const rounds = 20
 	for r := 0; r < rounds; r++ {
@@ -394,7 +375,7 @@ func TestBoundedBlockingQueue_FastPath_ConcurrentShutdownDrain(t *testing.T) {
 			}(i)
 		}
 
-		// 变化 drain 触发相位，覆盖快速通道命中/miss 与 draining 置位的交错。
+		// 变化 drain 触发相位，覆盖不同交错时序。
 		time.Sleep(time.Duration(r%4) * time.Millisecond)
 		drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		drainErr := q.ShutdownWithDrain(drainCtx)

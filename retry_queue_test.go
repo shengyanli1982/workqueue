@@ -99,7 +99,7 @@ func TestRetryQueue_EmptyRetryKey(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRetryKeyEmpty)
 }
 
-// immediateRetryPolicy 始终返回零延迟，使 Retry 走立即路径。
+// immediateRetryPolicy 始终返回零延迟。
 type immediateRetryPolicy struct {
 	maxRetries int
 }
@@ -111,7 +111,7 @@ func (p *immediateRetryPolicy) NextDelay(_ any, attempt int, _ error) (time.Dura
 	return 0, true
 }
 
-// fixedDelayRetryPolicy 返回固定延迟，用于延迟路径（PutWithDelay）测试。
+// fixedDelayRetryPolicy 返回固定延迟。
 type fixedDelayRetryPolicy struct {
 	delay      time.Duration
 	maxRetries int
@@ -124,8 +124,7 @@ func (p *fixedDelayRetryPolicy) NextDelay(_ any, attempt int, _ error) (time.Dur
 	return p.delay, true
 }
 
-// TestRetryQueue_Idempotent_RetryImmediate 复现 D2 [P0] 立即路径：
-// 幂等模式下 Retry 应返回 nil，元素重新入队可再次 Get。
+// TestRetryQueue_Idempotent_RetryImmediate 幂等模式下 Retry 立即路径：元素重新入队可再次 Get。
 func TestRetryQueue_Idempotent_RetryImmediate(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(&immediateRetryPolicy{maxRetries: 3})
 	config.WithValueIdempotent()
@@ -146,7 +145,7 @@ func TestRetryQueue_Idempotent_RetryImmediate(t *testing.T) {
 	assert.Equal(t, "pay-callback", requeued)
 }
 
-// TestRetryQueue_Idempotent_RetryDelayed 验证 D2 延迟路径：到期后 puller 转运，元素可再次 Get。
+// TestRetryQueue_Idempotent_RetryDelayed 幂等模式下 Retry 延迟路径：到期后可再次 Get。
 func TestRetryQueue_Idempotent_RetryDelayed(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(&fixedDelayRetryPolicy{delay: 30 * time.Millisecond, maxRetries: 3})
 	config.WithValueIdempotent()
@@ -162,14 +161,13 @@ func TestRetryQueue_Idempotent_RetryDelayed(t *testing.T) {
 	err = q.Retry(value, errors.New("process failed"))
 	assert.NoError(t, err)
 
-	// puller 心跳扫描，转运延迟至多约 330ms。
+	// 等待 puller 转运。
 	requeued, err := waitQueueGet(t, q, 2*time.Second)
 	assert.NoError(t, err, "delayed-retried element must be transported by puller and gettable again")
 	assert.Equal(t, "pay-callback-delay", requeued)
 }
 
-// TestRetryQueue_Idempotent_RetryDelayed_DedupWithUserPut 验证延迟到期前用户 Put 的去重：
-// puller 转运时撞 ErrElementAlreadyExist 丢弃，队列中恰好一份。
+// TestRetryQueue_Idempotent_RetryDelayed_DedupWithUserPut 延迟到期前用户 Put 同值，puller 转运时去重丢弃。
 func TestRetryQueue_Idempotent_RetryDelayed_DedupWithUserPut(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(&fixedDelayRetryPolicy{delay: 100 * time.Millisecond, maxRetries: 3})
 	config.WithValueIdempotent()
@@ -184,14 +182,14 @@ func TestRetryQueue_Idempotent_RetryDelayed_DedupWithUserPut(t *testing.T) {
 
 	assert.NoError(t, q.Retry(value, errors.New("process failed")))
 
-	// 到期前用户重新 Put 同值。
+	// 用户重新 Put 同值。
 	assert.NoError(t, q.Put("dedup-case"))
 
 	requeued, err := waitQueueGet(t, q, 2*time.Second)
 	assert.NoError(t, err)
 	assert.Equal(t, "dedup-case", requeued)
 
-	// 等待 puller 越过到期点，确认延迟项被去重丢弃。
+	// 确认延迟项被去重丢弃。
 	time.Sleep(600 * time.Millisecond)
 	_, err = q.Get()
 	assert.ErrorIs(t, err, ErrQueueIsEmpty, "discarded duplicate must not produce a second copy")
@@ -233,7 +231,7 @@ func (c *testRetryQueueCallback) OnForget(value any) {
 	c.mu.Unlock()
 }
 
-// TestRetryQueue_DeadLetterBridge_Exhausted 验证 G9：重试耗尽时自动转入死信队列。
+// TestRetryQueue_DeadLetterBridge_Exhausted 验证重试耗尽时自动转入死信队列。
 func TestRetryQueue_DeadLetterBridge_Exhausted(t *testing.T) {
 	dlq := NewDeadLetterQueue(nil)
 	defer dlq.Shutdown()
@@ -272,7 +270,7 @@ func TestRetryQueue_DeadLetterBridge_Exhausted(t *testing.T) {
 	assert.Nil(t, letter.Meta)
 }
 
-// TestRetryQueue_DeadLetterBridge_IDMonotonic 验证死信 ID 严格单调递增。
+// TestRetryQueue_DeadLetterBridge_IDMonotonic 验证死信 ID 单调递增。
 func TestRetryQueue_DeadLetterBridge_IDMonotonic(t *testing.T) {
 	dlq := NewDeadLetterQueue(nil)
 	defer dlq.Shutdown()
@@ -312,7 +310,7 @@ func TestRetryQueue_DeadLetterBridge_IDMonotonic(t *testing.T) {
 	}
 }
 
-// dlqInspectingCallback 在 OnRetryExhausted 时刻记录死信队列长度。
+// dlqInspectingCallback 记录耗尽时死信队列长度。
 type dlqInspectingCallback struct {
 	dlq          Queue
 	lenAtExhaust int
@@ -332,8 +330,7 @@ func (c *dlqInspectingCallback) OnRetryExhausted(any, int, error) {
 	c.lenAtExhaust = c.dlq.Len()
 }
 
-// TestRetryQueue_DeadLetterBridge_AfterExhaustedCallback 验证 G9 时序：
-// PutDead 发生在 OnRetryExhausted 回调之后。
+// TestRetryQueue_DeadLetterBridge_AfterExhaustedCallback 验证 PutDead 发生在 OnRetryExhausted 回调之后。
 func TestRetryQueue_DeadLetterBridge_AfterExhaustedCallback(t *testing.T) {
 	dlq := NewDeadLetterQueue(nil)
 	defer dlq.Shutdown()
@@ -368,11 +365,10 @@ func TestRetryQueue_DeadLetterBridge_AfterExhaustedCallback(t *testing.T) {
 	assert.Equal(t, 1, dlq.Len(), "letter must be in DLQ after Retry returns")
 }
 
-// TestRetryQueue_DeadLetterBridge_PutDeadFailure 验证 PutDead 失败时桥不崩溃，
-// Retry 仍返回 ErrRetryExhausted，耗尽事件仍由回调报告。
+// TestRetryQueue_DeadLetterBridge_PutDeadFailure 验证 PutDead 失败时 Retry 仍返回 ErrRetryExhausted，回调仍触发。
 func TestRetryQueue_DeadLetterBridge_PutDeadFailure(t *testing.T) {
 	dlq := NewDeadLetterQueue(nil)
-	dlq.Shutdown() // 使后续 PutDead 失败
+	dlq.Shutdown() // 使 PutDead 失败
 
 	callback := &testRetryQueueCallback{}
 	config := NewRetryQueueConfig().
@@ -405,8 +401,7 @@ func TestRetryQueue_DeadLetterBridge_PutDeadFailure(t *testing.T) {
 	assert.Equal(t, 0, dlq.Len(), "no letter can land in a closed DLQ")
 }
 
-// TestRetryQueue_RetryExhausted_WithoutDLQ 未配置死信时耗尽路径回归：
-// 返回 ErrRetryExhausted、attempts 归零，队列继续可用。
+// TestRetryQueue_RetryExhausted_WithoutDLQ 未配置死信时耗尽路径：attempts 归零，队列继续可用。
 func TestRetryQueue_RetryExhausted_WithoutDLQ(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(NewExponentialRetryPolicy(0, 0, 1))
 	q := NewRetryQueue(config)
@@ -430,7 +425,7 @@ func TestRetryQueue_RetryExhausted_WithoutDLQ(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRetryExhausted)
 	assert.Equal(t, 0, q.NumRequeues("task"))
 
-	// 耗尽后同值可重新走完整重试周期。
+	// 耗尽后可重新走重试周期。
 	assert.NoError(t, q.Put("task"))
 	value, err = q.Get()
 	assert.NoError(t, err)
@@ -438,7 +433,7 @@ func TestRetryQueue_RetryExhausted_WithoutDLQ(t *testing.T) {
 	assert.Equal(t, 1, q.NumRequeues("task"))
 }
 
-// zeroDelayPolicy D5 专用零延迟策略：attempt ≤ 2 时放行，超过后拒绝。
+// zeroDelayPolicy 零延迟策略：attempt > 2 时拒绝。
 type zeroDelayPolicy struct{}
 
 func (p *zeroDelayPolicy) NextDelay(_ any, attempt int, _ error) (time.Duration, bool) {
@@ -448,8 +443,7 @@ func (p *zeroDelayPolicy) NextDelay(_ any, attempt int, _ error) (time.Duration,
 	return 0, true
 }
 
-// TestRetryQueue_ZeroDelayPolicy_AttemptsAccumulate 复现 D5：零延迟策略下
-// attempts 应逐次累积，第 3 次耗尽并重置计数。
+// TestRetryQueue_ZeroDelayPolicy_AttemptsAccumulate 零延迟下 attempts 逐次累积，第 3 次耗尽并重置。
 func TestRetryQueue_ZeroDelayPolicy_AttemptsAccumulate(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(&zeroDelayPolicy{})
 	q := NewRetryQueue(config)
@@ -477,10 +471,7 @@ func TestRetryQueue_ZeroDelayPolicy_AttemptsAccumulate(t *testing.T) {
 	assert.Equal(t, 0, q.NumRequeues("task"), "exhaustion must reset attempts")
 }
 
-// TestRetryQueue_ZeroDelayPolicy_ExhaustsInsteadOfRetryingForever 以有界循环
-// 固化“零延迟策略必然耗尽”：策略允许至多 2 次重试，3 次 Retry 调用内必须耗尽。
-// 修复前 attempts 永不累积、Retry 无限重入队，该循环会跑满上限而失败；
-// 上限将“无限重试”转化为确定性可观察的断言失败，测试自身不会挂死。
+// TestRetryQueue_ZeroDelayPolicy_ExhaustsInsteadOfRetryingForever 零延迟策略必然耗尽，不无限重试。
 func TestRetryQueue_ZeroDelayPolicy_ExhaustsInsteadOfRetryingForever(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(&zeroDelayPolicy{})
 	q := NewRetryQueue(config)
@@ -505,8 +496,7 @@ func TestRetryQueue_ZeroDelayPolicy_ExhaustsInsteadOfRetryingForever(t *testing.
 	assert.True(t, exhausted, "zero-delay policy must exhaust; infinite retry detected")
 }
 
-// TestRetryQueue_ZeroDelayPolicy_DeadLetterBridge 验证 D5 + G9：零延迟策略耗尽时
-// 死信桥正常触发，Attempts 为累积值。
+// TestRetryQueue_ZeroDelayPolicy_DeadLetterBridge 零延迟耗尽时死信桥正常触发。
 func TestRetryQueue_ZeroDelayPolicy_DeadLetterBridge(t *testing.T) {
 	dlq := NewDeadLetterQueue(nil)
 	defer dlq.Shutdown()
@@ -575,7 +565,7 @@ func TestRetryQueue_Callback(t *testing.T) {
 	assert.Equal(t, []any{"task"}, callback.forgets)
 }
 
-// TestRetryQueue_RequeueCounts 验证 G5：RequeueCounts 返回 attempts 快照副本。
+// TestRetryQueue_RequeueCounts 验证 RequeueCounts 返回 attempts 快照。
 func TestRetryQueue_RequeueCounts(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(NewExponentialRetryPolicy(0, 0, 3))
 	q := NewRetryQueue(config)
@@ -601,7 +591,7 @@ func TestRetryQueue_RequeueCounts(t *testing.T) {
 	assert.Equal(t, 2, counts[keyB])
 }
 
-// TestRetryQueue_RequeueCounts_CustomKeyFunc 验证自定义 key 函数时 map key 跟随输出。
+// TestRetryQueue_RequeueCounts_CustomKeyFunc 自定义 key 函数时 map key 正确。
 func TestRetryQueue_RequeueCounts_CustomKeyFunc(t *testing.T) {
 	config := NewRetryQueueConfig().
 		WithPolicy(NewExponentialRetryPolicy(0, 0, 3)).
@@ -620,7 +610,7 @@ func TestRetryQueue_RequeueCounts_CustomKeyFunc(t *testing.T) {
 	assert.Equal(t, 1, counts["custom-task"])
 }
 
-// TestRetryQueue_RequeueCounts_EmptyAndCopyMutation 验证空队列返回非 nil 副本，篡改不影响内部状态。
+// TestRetryQueue_RequeueCounts_EmptyAndCopyMutation 快照为副本，篡改不影响内部状态。
 func TestRetryQueue_RequeueCounts_EmptyAndCopyMutation(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(NewExponentialRetryPolicy(0, 0, 3))
 	q := NewRetryQueue(config)
@@ -628,7 +618,7 @@ func TestRetryQueue_RequeueCounts_EmptyAndCopyMutation(t *testing.T) {
 
 	empty := q.RequeueCounts()
 	assert.NotNil(t, empty)
-	empty["probe"] = 42 // 副本可写，不得 panic
+	empty["probe"] = 42
 
 	assert.NoError(t, q.Put("task"))
 
@@ -648,7 +638,7 @@ func TestRetryQueue_RequeueCounts_EmptyAndCopyMutation(t *testing.T) {
 	assert.Equal(t, 1, fresh[key], "mutating the snapshot must not affect internal attempts")
 }
 
-// TestRetryQueue_RequeueCounts_SnapshotDetached 验证快照脱锁，并发操作不被阻塞。
+// TestRetryQueue_RequeueCounts_SnapshotDetached 快照脱锁，并发操作不被阻塞。
 func TestRetryQueue_RequeueCounts_SnapshotDetached(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(NewExponentialRetryPolicy(0, 0, -1))
 	q := NewRetryQueue(config)
@@ -693,8 +683,7 @@ func TestRetryQueue_RequeueCounts_SnapshotDetached(t *testing.T) {
 	<-trafficDone
 }
 
-// TestRetryQueue_PutFailure_NoAttemptDrift 复现 #8(a)：幂等模式下 Retry 内层 Put 失败时
-// attempts 不得漂移。
+// TestRetryQueue_PutFailure_NoAttemptDrift 幂等模式下 Retry 内层 Put 失败时 attempts 不漂移。
 func TestRetryQueue_PutFailure_NoAttemptDrift(t *testing.T) {
 	config := NewRetryQueueConfig().WithPolicy(&immediateRetryPolicy{maxRetries: 5})
 	config.WithValueIdempotent()
@@ -707,15 +696,15 @@ func TestRetryQueue_PutFailure_NoAttemptDrift(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "task", value)
 
-	// 第一次 Retry：命中 processing 挂起路径，attempts=1。
+	// 第一次 Retry，attempts=1。
 	assert.NoError(t, q.Retry(value, errors.New("fail-1")))
 	assert.Equal(t, 1, q.NumRequeues("task"))
 
-	// 第二次 Retry：元素在队 → 内层 Put 返回 ErrElementAlreadyExist。
+	// 第二次 Retry：元素已在队，Put 返回 ErrElementAlreadyExist。
 	err = q.Retry(value, errors.New("fail-2"))
 	assert.ErrorIs(t, err, ErrElementAlreadyExist)
 
-	// 失败的 Retry 不得留下计数漂移。
+	// 失败的 Retry 不得漂移计数。
 	assert.Equal(t, 1, q.NumRequeues("task"), "failed Put must roll back the claimed attempt (#8a drift)")
 
 	key := fmt.Sprintf("%T:%#v", "task", "task")
@@ -723,10 +712,7 @@ func TestRetryQueue_PutFailure_NoAttemptDrift(t *testing.T) {
 	assert.Equal(t, 1, counts[key], "RequeueCounts must not leak the rolled-back attempt")
 }
 
-// barrierExhaustPolicy 是 #8(b) 并发双耗尽的确定性复现策略：
-// attempt ≤ 1 时立即放行（预置计数用）；attempt > 1 时拒绝重试，
-// 且阻塞到 expected 个调用方全部进入耗尽决策点后才统一放行——
-// 保证所有并发 Retry 都以“待耗尽”状态同时进入副作用分支。
+// barrierExhaustPolicy 并发耗尽测试策略：阻塞到所有调用方进入耗尽决策点后统一放行。
 type barrierExhaustPolicy struct {
 	expected int
 	release  chan struct{}
@@ -752,8 +738,7 @@ func (p *barrierExhaustPolicy) NextDelay(_ any, attempt int, _ error) (time.Dura
 	return 0, false
 }
 
-// TestRetryQueue_ConcurrentExhaustion_FiresExactlyOnce 复现 #8(b)：并发耗尽时
-// OnRetryExhausted 和死信恰好触发一次，无重复副作用。
+// TestRetryQueue_ConcurrentExhaustion_FiresExactlyOnce 并发耗尽时副作用恰好触发一次。
 func TestRetryQueue_ConcurrentExhaustion_FiresExactlyOnce(t *testing.T) {
 	const n = 8
 
@@ -777,7 +762,7 @@ func TestRetryQueue_ConcurrentExhaustion_FiresExactlyOnce(t *testing.T) {
 	assert.NoError(t, q.Retry(value, errors.New("transient")))
 	assert.Equal(t, 1, q.NumRequeues("task"))
 
-	// 并发 n 个 Retry 同时进入耗尽分支。
+	// 并发 Retry 同时进入耗尽分支。
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {

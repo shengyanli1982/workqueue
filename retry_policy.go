@@ -13,10 +13,8 @@ func (p *nopRetryPolicyImpl) NextDelay(any, int, error) (time.Duration, bool) {
 // NewNopRetryPolicyImpl 返回始终不重试的策略。
 func NewNopRetryPolicyImpl() RetryPolicy { return &nopRetryPolicyImpl{} }
 
-// exponentialRetryPolicyImpl 使用指数退避策略：
-// 等待时长 baseDelay×2^(attempt-1)，以 maxDelay 为上限，
-// 超过 maxRetries 后拒绝重试（maxRetries < 0 不限制）。
-// jitterRatio 为封顶后的向下扰动比例（0 无 jitter，见 applyJitter）。
+// exponentialRetryPolicyImpl 指数退避重试策略，等待时长 baseDelay×2^(attempt-1)，
+// 以 maxDelay 为上限，超过 maxRetries 后终止重试（< 0 不限制）。
 type exponentialRetryPolicyImpl struct {
 	baseDelay   time.Duration
 	maxDelay    time.Duration
@@ -24,9 +22,7 @@ type exponentialRetryPolicyImpl struct {
 	jitterRatio float64
 }
 
-// NextDelay 计算下一次重试的等待时长。
-// attempt 不超过 maxRetries 时返回 (delay, true)，否则 (0, false) 终止重试。
-// 循环翻倍避免溢出，封顶后施加 jitter。
+// NextDelay 计算下一次重试等待时长，超过 maxRetries 返回 (0, false) 终止重试。
 func (p *exponentialRetryPolicyImpl) NextDelay(_ any, attempt int, _ error) (time.Duration, bool) {
 	if attempt <= 0 {
 		attempt = 1
@@ -59,10 +55,8 @@ func NewExponentialRetryPolicy(baseDelay, maxDelay time.Duration, maxRetries int
 	return NewExponentialRetryPolicyWithJitter(baseDelay, maxDelay, maxRetries, 0)
 }
 
-// NewExponentialRetryPolicyWithJitter 创建带抖动的指数退避重试策略：
-// 封顶后向下扰动，均匀分布于 [delay×(1-ratio), delay]，永不超过封顶值。
-// ratio <= 0 无 jitter，ratio > 1 按 1 处理；maxRetries < 0 不限制。
-// 并发安全（策略本身无可变状态）。
+// NewExponentialRetryPolicyWithJitter 创建带 jitter 的指数退避重试策略。
+// ratio 控制向下扰动幅度，<= 0 无 jitter，> 1 按 1 处理。
 func NewExponentialRetryPolicyWithJitter(baseDelay, maxDelay time.Duration, maxRetries int, ratio float64) RetryPolicy {
 	if baseDelay <= 0 {
 		baseDelay = 100 * time.Millisecond

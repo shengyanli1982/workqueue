@@ -5,10 +5,9 @@ import (
 	"testing"
 )
 
-// 类型特化对照基准（P1）：覆盖四种特化类型、混合退化与通用类型路径。
-// 负载形态与既有 BenchmarkSet_Add 一致：唯一 key 逐个写入，map 持续增长。
+// 类型特化对照基准：覆盖四种特化类型、混合退化与通用类型路径。
 
-// benchStructKey 代表落入通用 map[any] 路径的自定义类型。
+// benchStructKey 代表落入通用 map[any] 的自定义类型。
 type benchStructKey struct {
 	a int64
 	b int64

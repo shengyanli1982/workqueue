@@ -41,9 +41,8 @@ func BenchmarkQueue_PutAndGet(b *testing.B) {
 	}
 }
 
-// BenchmarkQueue_PutGetDone 测量非幂等模式下 Put→Get→Done 完整热路径：
-// Done 触发 OnDone 回调（best-effort 完成信号），是回调契约对称修正的
-// 性能回归对照基准，与 BenchmarkQueue_Idempotent_PutGetDone 结构一致。
+// BenchmarkQueue_PutGetDone 测量非幂等模式下 Put→Get→Done 完整热路径，
+// 作为幂等 PutGetDone 的性能对照基准。
 func BenchmarkQueue_PutGetDone(b *testing.B) {
 	q := NewQueue(nil)
 	b.ReportAllocs()
@@ -122,8 +121,7 @@ func BenchmarkQueue_Idempotent_DuplicatePut(b *testing.B) {
 }
 
 // BenchmarkQueue_Idempotent_Put_String 测量字符串 key 下的幂等 Put 热路径，
-// 与 BenchmarkQueue_Idempotent_Put（int key）结构一致：每元素两次 Put，
-// 第二次命中去重返回 ErrElementAlreadyExist。P1 集合特化的对照基准。
+// 与 int key 版本对照。每元素两次 Put，第二次命中去重。
 func BenchmarkQueue_Idempotent_Put_String(b *testing.B) {
 	conf := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(conf)
@@ -142,8 +140,7 @@ func BenchmarkQueue_Idempotent_Put_String(b *testing.B) {
 	}
 }
 
-// BenchmarkQueue_Idempotent_Done 测量幂等模式下 Done 的开销：
-// 预先将 b.N 个元素全部 Get 走（处于处理中状态），再逐个 Done。
+// BenchmarkQueue_Idempotent_Done 测量幂等模式下 Done 的开销。
 func BenchmarkQueue_Idempotent_Done(b *testing.B) {
 	conf := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(conf)

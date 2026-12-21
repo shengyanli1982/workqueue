@@ -47,10 +47,9 @@ type leasedQueueImpl struct {
 	draining atomic.Bool
 
 	// inTransit 直通内层 Put 的在途操作数（用户 Put / Nack / reaper 归还），
-	// 参与 drain 判定：removeLease 认领租约后、元素入队前的过渡区间既不在
-	// 租约表也不在队列，untracked 模式无内层簿记兜底，drainedForShutdown
-	// 必须感知在途入队，防止末次判定从间隙放行导致入队成功后被 closeNow
-	// 静默丢弃（镜像 timerQueueImpl/delayingQueueImpl 的 inTransit 先例）。
+	// 参与 drain 判定：removeLease 认领后、元素入队前的过渡区间既不在
+	// 租约表也不在队列，drainedForShutdown 必须感知在途入队防止元素被
+	// closeNow 静默丢弃。
 	inTransit atomic.Int64
 
 	// discardedLeased 关停时丢弃的在租租约累计计数
@@ -75,10 +74,9 @@ func NewLeasedQueue(config *LeasedQueueConfig) LeasedQueue {
 	return q
 }
 
-// nextLeaseID 生成不透明租约 ID：单调递增序号按 8 字节大端序二进制编码为
-// string——免除法转换（base-36 的 strconv 路径含硬件除法，profile 热点）、
-// 单次分配（含 string 转换，缓冲区不逃逸）、字典序与序号一致。调用方仅应
-// 将其作为不透明令牌使用（唯一、非空、可作 map key），不得解析内部格式。
+// nextLeaseID 生成不透明租约 ID：单调递增序号按 8 字节大端序编码为 string，
+// 免除法转换、单次分配、字典序与序号一致。调用方应将其作为不透明令牌使用，
+// 不得解析内部格式。
 func (q *leasedQueueImpl) nextLeaseID() string {
 	var raw [8]byte
 	binary.BigEndian.PutUint64(raw[:], q.leaseID.Add(1))
@@ -169,10 +167,7 @@ func (q *leasedQueueImpl) Ack(leaseID string) error {
 // Nack 否定确认：移除租约、元素重入队并触发 OnNack。
 // claim-first 语义：先移除租约再入队，避免与 reaper 竞态导致重复入队。
 // 入队失败时租约按原 deadline 恢复，元素不丢失。
-// 归还全程计 inTransit 占位：removeLease 认领后、元素入队前的过渡区间
-// 既不在租约表也不在队列（untracked 模式无内层簿记兜底），
-// drainedForShutdown 必须感知在途归还，防止末次判定从间隙放行后
-// Nack 静默成功的元素被 closeNow 丢弃。
+// 归还全程计 inTransit 占位，防止 drain 判定从过渡区间放行。
 func (q *leasedQueueImpl) Nack(leaseID string, reason error) error {
 	q.inTransit.Add(1)
 
@@ -264,9 +259,8 @@ func (q *leasedQueueImpl) ShutdownWithDrain(ctx context.Context) error {
 }
 
 // drainedForShutdown 判定 drain 完成：无在途入队 ∧ 无在租项 ∧ 内层队列已 drained。
-// 持锁跨越内层判定，避免 TOCTOU；内层簿记覆盖过渡窗口。
-// inTransit 覆盖直通 Put/Nack/reaper 归还的"已出租约表、未入内层队列"
-// 过渡区间（untracked 模式无内层簿记兜底）。
+// 持锁跨越内层判定，避免 TOCTOU。
+// inTransit 覆盖"已出租约表、未入内层队列"的过渡区间。
 func (q *leasedQueueImpl) drainedForShutdown(inner *queueImpl) bool {
 
 	q.lock.Lock()
@@ -288,21 +282,16 @@ func (q *leasedQueueImpl) IsDraining() bool {
 	return q.draining.Load()
 }
 
-// DiscardedLeased 返回关停时丢弃的在租租约累计计数。原子读取，并发安全
-// （暴露方式镜像 delayingQueueImpl.DiscardedDelayed：impl 方法、
-// 非 LeasedQueue 接口成员）。
+// DiscardedLeased 返回关停时丢弃的在租租约累计计数（impl 方法，非接口成员）。
 func (q *leasedQueueImpl) DiscardedLeased() int64 {
 	return q.discardedLeased.Load()
 }
 
 // Put 覆写嵌入 Queue：drain 期间拒绝新用户入队。
-// 直通入队计 inTransit 占位并在增计数后复查 IsClosed/draining（复查条件
-// 对齐 timerQueueImpl/delayingQueueImpl 的 putDirect 先例）：增计数保证
-// drainedForShutdown 感知在途入队（末次判定不会从"锁外检查通过后停摆"
-// 的间隙放行），复查拒绝线性化序在 drain 置位之后的入队，共同关闭
-// "偷渡入内层后被 closeNow 静默丢弃"的 TOCTOU 窗口（协议镜像
-// timerQueueImpl.putDirect）。不能改为置位内层 draining——Nack/reaper
-// 归还路径依赖 drain 期间 inner.Put 成功（被拒会使租约永不清空、drain 悬挂）。
+// 直通入队计 inTransit 占位并在增计数后复查 IsClosed/draining：增计数保证
+// drainedForShutdown 感知在途入队，复查拒绝 drain 置位之后的入队，共同关闭
+// TOCTOU 窗口。不能置位内层 draining——Nack/reaper 归还路径依赖 drain 期间
+// inner.Put 成功（被拒会使租约永不清空、drain 悬挂）。
 func (q *leasedQueueImpl) Put(value any) error {
 
 	if q.draining.Load() {
@@ -320,8 +309,7 @@ func (q *leasedQueueImpl) Put(value any) error {
 	return err
 }
 
-// closeNow 停止 reaper 并清空 leases：残留在租租约随关停丢弃并计入
-// discardedLeased（簿记闭环，镜像 delayingQueueImpl 丢弃计数先例）。
+// closeNow 停止 reaper 并清空 leases，残留在租租约随关停丢弃并计入 discardedLeased。
 func (q *leasedQueueImpl) closeNow() {
 	close(q.closed)
 	q.wg.Wait()
@@ -333,9 +321,8 @@ func (q *leasedQueueImpl) closeNow() {
 }
 
 // restoreLease 按原样恢复租约：claim 后入队失败或陈旧化复查路径均经此恢复。
-// leases 已被 closeNow 清 nil 时随关停丢弃并计入 discardedLeased——
-// closeNow 只统计仍在表内的租约，本路径的租约在 closeNow 前已被 claim 出表，
-// 两处经同一把锁互斥，不会重复计数（簿记闭环，绝不静默丢失）。
+// leases 已被 closeNow 清 nil 时随关停丢弃并计入 discardedLeased，两处经同一把锁
+// 互斥，不会重复计数。
 func (q *leasedQueueImpl) restoreLease(leaseID string, item leasedItem) {
 	q.lock.Lock()
 	if q.leases != nil {

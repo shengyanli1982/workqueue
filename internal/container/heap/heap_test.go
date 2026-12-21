@@ -372,9 +372,7 @@ func TestHeap_RemoveNilAndInvalid(t *testing.T) {
 	assert.Equal(t, int64(0), h.Len(), "heap should be empty after removing valid node")
 }
 
-// TestHeap_TailCorrectness_EqualPriorities 同优先级节点沿右链插入，
-// Back() 必须始终指向最后一个插入的同优先级节点（tail 更新需取等）。
-// 修复前：tail 比较使用严格大于，等优先级插入不更新 tail，Back() 滞留失效节点。
+// TestHeap_TailCorrectness_EqualPriorities 验证同优先级节点插入时 Back() 始终指向最新节点。
 func TestHeap_TailCorrectness_EqualPriorities(t *testing.T) {
 	h := New()
 
@@ -386,7 +384,7 @@ func TestHeap_TailCorrectness_EqualPriorities(t *testing.T) {
 		assert.Equal(t, nodes[0], h.Front(), "front must stay the earliest inserted equal-priority node")
 	}
 
-	// 全部弹出后 Front/Back 归 nil。
+	// 全部弹出后 Front/Back 应为 nil。
 	for i := 0; i < 5; i++ {
 		n := h.Pop()
 		assert.Equal(t, nodes[i], n, "equal-priority nodes must pop in insertion order")
@@ -395,14 +393,12 @@ func TestHeap_TailCorrectness_EqualPriorities(t *testing.T) {
 	assert.Nil(t, h.Back())
 }
 
-// TestHeap_Remove_TwoChildren_UnlinksGivenNode 验证 Remove 的双子节点路径
-// 物理解链的是调用者给定的节点本身（而非后继节点）：调用方（如队列的
-// Cancel/CancelDelay）在 Remove 后会把该节点归还节点池并 Reset 其指针，
-// 若该节点仍留在树中，Reset 将破坏树结构。
+// TestHeap_Remove_TwoChildren_UnlinksGivenNode 验证 Remove 在双子节点场景下
+// 物理解链的是给定节点本身，确保调用方 Reset 后不破坏树结构。
 func TestHeap_Remove_TwoChildren_UnlinksGivenNode(t *testing.T) {
 	for round := 0; round < 100; round++ {
 		h := New()
-		// 构造 root 带双子节点的稳定形状：2 为根，1/3 为左右子，4 为最右。
+		// 构造双子节点树形：2 为根，1/3 为左右子，4 为最右。
 		root := &lst.Node{Priority: 2, Value: "root"}
 		h.Push(root)
 		h.Push(&lst.Node{Priority: 1, Value: "left"})
@@ -410,14 +406,14 @@ func TestHeap_Remove_TwoChildren_UnlinksGivenNode(t *testing.T) {
 		h.Push(&lst.Node{Priority: 4, Value: "rightmost"})
 
 		h.Remove(root)
-		// 模拟归还节点池：Reset 归还不该影响树结构。
+		// 模拟归还节点池后 Reset，不应影响树结构。
 		root.Reset()
 
 		assert.Equal(t, int64(3), h.Len())
 		assert.Equal(t, int64(1), h.Front().Priority)
 		assert.Equal(t, int64(4), h.Back().Priority)
 
-		// 剩余节点仍可按序全部弹出。
+		// 剩余节点仍可按序弹出。
 		expected := []int64{1, 3, 4}
 		for _, p := range expected {
 			n := h.Pop()
@@ -428,8 +424,7 @@ func TestHeap_Remove_TwoChildren_UnlinksGivenNode(t *testing.T) {
 	}
 }
 
-// heapValidate 校验红黑树结构不变式：父链一致、根为黑、无连续红节点、
-// 黑高一致、计数正确、Front/Back 与中序首尾一致。
+// heapValidate 校验红黑树全部不变式：父链、根黑、无连续红、黑高、计数、首尾一致性。
 func heapValidate(t *testing.T, tree *RBTree, op string) {
 	t.Helper()
 
@@ -474,7 +469,7 @@ func heapValidate(t *testing.T, tree *RBTree, op string) {
 			next++
 		}
 		walk(n.Left, n, next)
-		// 中序位置记录首尾节点与计数。
+		// 中序遍历记录首尾节点与计数。
 		count++
 		if first == nil {
 			first = n
@@ -495,9 +490,8 @@ func heapValidate(t *testing.T, tree *RBTree, op string) {
 	}
 }
 
-// TestHeap_FuzzOps 以固定种子回放 Push/Remove/Pop 随机序列并逐步校验全部
-// 结构不变式；Remove/Pop 后对节点执行 Reset 以模拟队列归还节点池的行为。
-// 回归覆盖：deleteFixUp 空子节点修复、双子节点物理换位解链、同优先级 tail 更新。
+// TestHeap_FuzzOps 以固定种子随机回放 Push/Remove/Pop 序列，逐步校验红黑树不变式。
+// Remove/Pop 后 Reset 节点以模拟队列归还节点池。
 func TestHeap_FuzzOps(t *testing.T) {
 	for seed := int64(0); seed < 200; seed++ {
 		rng := rand.New(rand.NewSource(seed))
@@ -506,25 +500,25 @@ func TestHeap_FuzzOps(t *testing.T) {
 
 		for step := 0; step < 1500; step++ {
 			key := rng.Intn(60)
-			prio := int64(rng.Intn(5)) // 高碰撞优先级，模拟毫秒时间戳撞车
+			prio := int64(rng.Intn(5)) // 高碰撞优先级
 			ctx := fmt.Sprintf("seed=%d step=%d", seed, step)
 
 			switch rng.Intn(3) {
-			case 0: // push（同 key 不重复入树）
+			case 0: // push
 				if _, ok := inTree[key]; !ok {
 					n := &lst.Node{Value: key, Priority: prio}
 					tree.Push(n)
 					inTree[key] = n
 					heapValidate(t, tree, ctx+" push")
 				}
-			case 1: // remove + Reset（模拟 Cancel 后归还节点池）
+			case 1: // remove + Reset
 				if n, ok := inTree[key]; ok {
 					tree.Remove(n)
 					n.Reset()
 					delete(inTree, key)
 					heapValidate(t, tree, ctx+" remove")
 				}
-			case 2: // pop + Reset（模拟到期搬运后归还节点池）
+			case 2: // pop + Reset
 				if m := tree.Pop(); m != nil {
 					if v, ok := m.Value.(int); ok {
 						delete(inTree, v)

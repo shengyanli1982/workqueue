@@ -4,28 +4,17 @@ import (
 	"github.com/shengyanli1982/workqueue/v2/internal/container/set"
 )
 
-// idempotentBookkeeping 幂等簿记内部接口：将 queueImpl 热路径
-// （Put/popLocked/Done/isDrained/InFlight/closeNow）的双集合操作合并为
-// 语义级原语。默认配置走 fastBookkeeping（单 map 标志位，Put+Get+Done
-// 稳态周期 3 次 map 操作）；用户经 WithSetCreator 注入自定义集合时走
-// compatBookkeeping（双 Set，逐行复刻历史实现，含自定义 Set 的迭代顺序
-// 等全部语义）。构造时一次分支，热路径仅经接口分发，无默认/自定义判断。
-//
-// 锁纪律：全部方法必须在持有 q.lock 的临界区内调用（与旧双 Set 簿记一致）。
+// idempotentBookkeeping 幂等簿记内部接口，将热路径的双集合操作封装为语义级原语。
+// 默认走 fastBookkeeping；用户注入自定义集合时走 compatBookkeeping。
+// 锁纪律：全部方法必须在持有 q.lock 的临界区内调用。
 type idempotentBookkeeping interface {
-	// putMark 执行 Put 的幂等判定与标记，返回：
-	// idemAdded（不在队不处理中，调用方应入队）、
-	// idemPending（元素处理中，已打挂起标记，真实重入队推迟到 Done）、
-	// idemDuplicate（元素已在队，调用方应返回 ErrElementAlreadyExist）。
+	// putMark 执行 Put 幂等判定，返回 idemAdded / idemPending / idemDuplicate。
 	putMark(value any) int
 
 	// popTransfer 将弹出元素的簿记从在队搬运至处理中。
 	popTransfer(value any)
 
-	// doneClear 执行 Done 的簿记清理，返回：
-	// idemNotProcessing（非处理中元素，Done 为安全 no-op）、
-	// idemRequeue（处理完成且有挂起标记，调用方应重入队并唤醒等待者）、
-	// idemComplete（处理完成且无挂起，簿记已清除）。
+	// doneClear 执行 Done 簿记清理，返回 idemNotProcessing / idemRequeue / idemComplete。
 	doneClear(value any) int
 
 	// processingLen 返回处理中元素数量（isDrained 判定用）。
@@ -38,23 +27,21 @@ type idempotentBookkeeping interface {
 	cleanup()
 }
 
-// putMark 结果常量：与 set.FlagSet 结果常量逐值对齐（显式引用，消除
-// fast 路径热分支的映射转换），compat 实现返回同一组值。
+// putMark 结果常量，与 set.FlagSet 逐值对齐。
 const (
 	idemAdded     = set.PutMarkAdded
 	idemPending   = set.PutMarkPending
 	idemDuplicate = set.PutMarkDuplicate
 )
 
-// doneClear 结果常量：与 set.FlagSet 结果常量逐值对齐（同上）。
+// doneClear 结果常量，与 set.FlagSet 逐值对齐。
 const (
 	idemNotProcessing = set.DoneNotProcessing
 	idemRequeue       = set.DoneRequeue
 	idemComplete      = set.DoneComplete
 )
 
-// fastBookkeeping 默认路径：基于 set.FlagSet 的单 map 标志位实现。
-// 每个原语一次 map 读改写，替代旧双 Set 的每周期 6 次探测。
+// fastBookkeeping 默认路径，基于 set.FlagSet 的单 map 标志位实现。
 type fastBookkeeping struct {
 	fs *set.FlagSet
 }
@@ -69,9 +56,7 @@ func (b fastBookkeeping) processingLen() int    { return b.fs.ProcessingLen() }
 func (b fastBookkeeping) processingList() []any { return b.fs.ProcessingList() }
 func (b fastBookkeeping) cleanup()              { b.fs.Cleanup() }
 
-// compatBookkeeping 自定义 setCreator 路径：包装双 Set，逐行复刻历史
-// 双集合簿记，用户 Set 实现的全部语义（成员判定、迭代顺序、List 快照）
-// 原样保留。
+// compatBookkeeping 自定义 setCreator 路径，双 Set 复刻历史簿记语义。
 type compatBookkeeping struct {
 	state      Set
 	processing Set
@@ -79,7 +64,7 @@ type compatBookkeeping struct {
 
 func (b compatBookkeeping) putMark(value any) int {
 	if b.processing.Contains(value) {
-		// 元素处理中：打挂起标记，真实重入队推迟到 Done 时完成。
+		// 处理中元素打挂起标记，重入队推迟到 Done。
 		b.state.TryAdd(value)
 		return idemPending
 	}
@@ -112,10 +97,8 @@ func (b compatBookkeeping) cleanup() {
 	b.processing.Cleanup()
 }
 
-// flagStateView 将 set.FlagSet 适配为公开 Set 接口，语义 = 旧 state 集合
-// （成员性 = 在队或挂起）。仅供直接访问 q.state 的派生队列
-// （doubleEndedQueueImpl/parkingLotQueueImpl）兼容使用；queueImpl 热路径
-// 走 fastBookkeeping 合并原语，不经本视图。
+// flagStateView 将 FlagSet 适配为 Set 接口（语义 = 旧 state 集合），
+// 供直接访问 q.state 的派生队列兼容使用。
 type flagStateView struct {
 	fs *set.FlagSet
 }
@@ -129,8 +112,8 @@ func (v flagStateView) List() []any             { return v.fs.StateList() }
 func (v flagStateView) Len() int                { return v.fs.StateLen() }
 func (v flagStateView) Cleanup()                { v.fs.Cleanup() }
 
-// flagProcessingView 将 set.FlagSet 适配为公开 Set 接口，语义 = 旧
-// processing 集合（成员性 = 已 Get 未 Done）。用途同 flagStateView。
+// flagProcessingView 将 FlagSet 适配为 Set 接口（语义 = 旧 processing 集合），
+// 用途同 flagStateView。
 type flagProcessingView struct {
 	fs *set.FlagSet
 }
@@ -144,10 +127,7 @@ func (v flagProcessingView) List() []any             { return v.fs.ProcessingLis
 func (v flagProcessingView) Len() int                { return v.fs.ProcessingLen() }
 func (v flagProcessingView) Cleanup()                { v.fs.Cleanup() }
 
-// newIdempotentBookkeeping 按配置构造幂等簿记与配套 state/processing 视图。
-// 自定义 setCreator 时创建用户 Set 双实例（历史行为）；默认配置时创建共享
-// 单 FlagSet，q.state/q.processing 字段指向其 Set 视图（派生队列直接访问
-// 字段的兼容路径）。
+// newIdempotentBookkeeping 按配置构造幂等簿记与 state/processing 视图。
 func newIdempotentBookkeeping(config *QueueConfig) (idem idempotentBookkeeping, state, processing Set) {
 	if config.customSet {
 		state = config.setCreator()

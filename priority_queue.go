@@ -18,9 +18,7 @@ const (
 	PRIORITY_FASTEST = math.MinInt64
 )
 
-// priorityQueueImpl 使用红黑树按优先级排序。
-// 节点复用经内层 queueImpl 的内嵌 freelist（qi.lock 保护）：PutWithPriority
-// 锁内取节点、内层 Get 锁内归还，堆节点在同一 freelist 上闭合复用。
+// priorityQueueImpl 使用红黑树按优先级排序，堆节点复用内层 queueImpl 的 freelist。
 type priorityQueueImpl struct {
 	Queue
 	config  *PriorityQueueConfig
@@ -56,7 +54,7 @@ func NewPriorityQueue(config *PriorityQueueConfig) PriorityQueue {
 	return q
 }
 
-// Shutdown 立即关停优先级队列：委托内层队列执行关停清理。
+// Shutdown 立即关停优先级队列。
 func (q *priorityQueueImpl) Shutdown() {
 	q.Queue.Shutdown()
 }
@@ -86,7 +84,7 @@ func (q *priorityQueueImpl) IsDraining() bool {
 	return q.draining.Load()
 }
 
-// Put 以默认优先级（PRIORITY_NORMAL）入队，委托 PutWithPriority 实现。
+// Put 以默认优先级（PRIORITY_NORMAL）入队。
 func (q *priorityQueueImpl) Put(value any) error {
 	return q.PutWithPriority(value, PRIORITY_NORMAL)
 }
@@ -103,21 +101,17 @@ func (q *priorityQueueImpl) PutWithPriority(value any, priority int64) error {
 
 	qi := q.Queue.(*queueImpl)
 	qi.lock.Lock()
-	// 锁内复查 closed/draining（外层自有 draining 标记）：堆即内层容器，
-	// 本锁段与末次 isDrained 经同一把 qi.lock 串行化，凡在轮询放行之后
-	// 取得锁的锁段必见 draining=true，关闭 drain 放行至内层 Shutdown 的
-	// 偷渡窗口（镜像 queueImpl.Put 的锁内复查）。
+	// 锁内复查 closed/draining：堆即内层容器，本锁段与 isDrained 经同一把 qi.lock 串行化，
+	// 关闭 drain 放行至内层 Shutdown 的偷渡窗口。
 	if q.IsClosed() || q.draining.Load() {
 		qi.lock.Unlock()
 		return ErrQueueIsClosed
 	}
-	// 取节点在锁内（内层 freelist 由 qi.lock 保护，镜像 queueImpl.Put）：
-	// 内层 Get 弹出的节点回流同一 freelist，拒绝路径零节点操作。
+	// 取节点在锁内：内层 freelist 由 qi.lock 保护。
 	last := qi.getNodeLocked()
 	last.Value = value
 	last.Priority = priority
 	q.sorting.Push(last)
-	// 唤醒阻塞在 GetWithContext 上的消费者。
 	qi.notifyWaitersLocked()
 	qi.lock.Unlock()
 
@@ -133,7 +127,7 @@ func (q *priorityQueueImpl) GetWithContext(ctx context.Context) (any, error) {
 }
 
 // HeapRange 持锁遍历堆中全部元素，fn 返回 false 时提前终止。
-// fn 在队列锁内执行，禁止在 fn 中调用本队列任何方法（Put/PutWithPriority/Get 等），否则死锁。
+// fn 在队列锁内执行，禁止在 fn 中调用本队列任何方法，否则死锁。
 func (q *priorityQueueImpl) HeapRange(fn func(value any, priority int64) bool) {
 	qi := q.Queue.(*queueImpl)
 	qi.lock.Lock()

@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-// leasedBlockingOf 断言租约队列提供阻塞租约消费变体（opt-in 方法，
-// 外部使用者经类型断言获取，与 BlockingGetQueue 的 opt-in 风格一致）。
+// 断言租约队列提供 GetWithLeaseWithContext 方法。
 func leasedBlockingOf(t *testing.T, q LeasedQueue) interface {
 	GetWithLeaseWithContext(ctx context.Context, timeout time.Duration) (value any, leaseID string, err error)
 } {
@@ -36,8 +35,7 @@ type fixedLimiter struct{ delay time.Duration }
 
 func (l fixedLimiter) When(value any) time.Duration { return l.delay }
 
-// TestDelayingQueue_GetWithContext_WakesOnDue 验证到期项由 scheduler 搬入内层后
-// 唤醒阻塞消费者。
+// 延迟项到期搬入内层后唤醒阻塞消费者。
 func TestDelayingQueue_GetWithContext_WakesOnDue(t *testing.T) {
 	q := NewDelayingQueue(NewDelayingQueueConfig())
 	defer q.Shutdown()
@@ -62,8 +60,7 @@ func TestDelayingQueue_GetWithContext_WakesOnDue(t *testing.T) {
 	}
 }
 
-// TestTimerQueue_GetWithContext_WakesOnDue 验证定时项到期投递后唤醒阻塞消费者；
-// 取消调度后等待超时。
+// 定时项到期投递后唤醒阻塞消费者；取消调度后等待超时。
 func TestTimerQueue_GetWithContext_WakesOnDue(t *testing.T) {
 	t.Run("WakeOnDue", func(t *testing.T) {
 		q := NewTimerQueue(NewTimerQueueConfig())
@@ -110,8 +107,7 @@ func TestTimerQueue_GetWithContext_WakesOnDue(t *testing.T) {
 	})
 }
 
-// TestRetryQueue_GetWithContext_WakesAfterRetryDelay 验证重试延迟到期搬运后
-// 唤醒阻塞消费者（RetryQueue 委托 DelayingQueue 的 GetWithContext）。
+// 重试延迟到期后唤醒阻塞消费者。
 func TestRetryQueue_GetWithContext_WakesAfterRetryDelay(t *testing.T) {
 	cfg := NewRetryQueueConfig().WithPolicy(fixedDelayPolicy{delay: 60 * time.Millisecond})
 	q := NewRetryQueue(cfg)
@@ -146,8 +142,7 @@ func TestRetryQueue_GetWithContext_WakesAfterRetryDelay(t *testing.T) {
 	q.Done("task")
 }
 
-// TestRateLimitingQueue_GetWithContext_WakesAfterLimitDelay 验证限流延迟到期后
-// 唤醒阻塞消费者（委托 DelayingQueue 的 GetWithContext）。
+// 限流延迟到期后唤醒阻塞消费者。
 func TestRateLimitingQueue_GetWithContext_WakesAfterLimitDelay(t *testing.T) {
 	cfg := NewRateLimitingQueueConfig().WithLimiter(fixedLimiter{delay: 60 * time.Millisecond})
 	q := NewRateLimitingQueue(cfg)
@@ -170,8 +165,7 @@ func TestRateLimitingQueue_GetWithContext_WakesAfterLimitDelay(t *testing.T) {
 	}
 }
 
-// TestPriorityQueue_GetWithContext 验证优先级队列：Put/PutWithPriority 唤醒
-// 阻塞消费者（堆即内层存储，复用内层广播），且按优先级顺序出队。
+// 优先级队列：Put/PutWithPriority 唤醒阻塞消费者，按优先级出队。
 func TestPriorityQueue_GetWithContext(t *testing.T) {
 	t.Run("WakeOnPut", func(t *testing.T) {
 		q := NewPriorityQueue(NewPriorityQueueConfig())
@@ -229,8 +223,7 @@ func TestPriorityQueue_GetWithContext(t *testing.T) {
 	})
 }
 
-// TestLeasedQueue_GetWithLeaseWithContext 验证阻塞租约消费变体：
-// 阻塞唤醒、租约登记与 Ack、timeout<=0 回退 config.leaseDuration、ctx 取消。
+// 阻塞租约消费变体：阻塞唤醒、租约登记与 Ack、timeout 回退、ctx 取消。
 func TestLeasedQueue_GetWithLeaseWithContext(t *testing.T) {
 	t.Run("BlockThenWakeAndLease", func(t *testing.T) {
 		q := NewLeasedQueue(NewLeasedQueueConfig().WithLeaseDuration(500 * time.Millisecond))
@@ -347,8 +340,7 @@ func TestLeasedQueue_GetWithLeaseWithContext(t *testing.T) {
 	})
 }
 
-// TestBoundedBlockingQueue_GetWithContext_NeverReturnsEmpty 验证 BBQ 阻塞消费
-// 永不返回 ErrQueueIsEmpty：空队列等待 ctx 超时，关闭唤醒返回 ErrQueueIsClosed。
+// BBQ 阻塞消费永不返回 ErrQueueIsEmpty：空队列等待 ctx 超时，关闭唤醒返回 ErrQueueIsClosed。
 func TestBoundedBlockingQueue_GetWithContext_NeverReturnsEmpty(t *testing.T) {
 	q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(16))
 	bq := blockingGetOf(t, q)
@@ -385,7 +377,7 @@ func TestBoundedBlockingQueue_GetWithContext_NeverReturnsEmpty(t *testing.T) {
 		t.Fatal("GetWithContext returned ErrQueueIsEmpty")
 	}
 
-	// 空队列上阻塞的消费者：ctx 超时与关闭唤醒均不得返回 ErrQueueIsEmpty。
+	// 空队列阻塞的消费者：ctx 超时与关闭唤醒均不返回 ErrQueueIsEmpty。
 	started := make(chan struct{})
 	ch := make(chan error, 1)
 	go func() {
@@ -411,7 +403,7 @@ func TestBoundedBlockingQueue_GetWithContext_NeverReturnsEmpty(t *testing.T) {
 	}
 }
 
-// TestDeadLetterQueue_GetWithContext 验证死信队列阻塞消费委托内层并返回 *DeadLetter。
+// 死信队列阻塞消费委托内层，返回 *DeadLetter。
 func TestDeadLetterQueue_GetWithContext(t *testing.T) {
 	q := NewDeadLetterQueue(NewDeadLetterQueueConfig())
 	defer q.Shutdown()

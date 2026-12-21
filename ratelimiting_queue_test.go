@@ -229,7 +229,7 @@ func TestRateLimitingQueueImpl_EmptyQueueGet(t *testing.T) {
 	assert.ErrorIs(t, err, ErrQueueIsEmpty, "Get should return ErrQueueIsEmpty")
 }
 
-// delayRecordingCallback 只记录 OnDelay 的延迟值，用于观测限流入堆的实际退避。
+// delayRecordingCallback 记录 OnDelay 的延迟值，用于观测限流退避。
 type delayRecordingCallback struct {
 	mu     sync.Mutex
 	delays []int64
@@ -255,9 +255,7 @@ func (c *delayRecordingCallback) snapshot() []int64 {
 	return out
 }
 
-// TestRateLimitingQueueImpl_Forget 验证队列级 Forget 与 limiter 的联动：
-// 持有 LimiterForgetter 限流器时，Forget 清理该 item 的退避状态（下次入堆
-// 延迟回到 base）；持有不支持 Forget 的限流器时，Forget 为安全 no-op。
+// TestRateLimitingQueueImpl_Forget 验证 Forget 清理退避状态；不支持 Forget 的限流器为安全 no-op。
 func TestRateLimitingQueueImpl_Forget(t *testing.T) {
 	callback := &delayRecordingCallback{}
 	limiter := NewItemExponentialFailureRateLimiter(50*time.Millisecond, time.Second)
@@ -276,17 +274,16 @@ func TestRateLimitingQueueImpl_Forget(t *testing.T) {
 
 	forgetter.Forget("k")
 
-	assert.NoError(t, q.PutWithLimited("k")) // 计数已清理，退避回到 50ms
+	assert.NoError(t, q.PutWithLimited("k")) // 退避回到 base 50ms
 	assert.Equal(t, []int64{50, 100, 50}, callback.snapshot())
 
-	// nil item 为安全 no-op。
+	// nil item 为 no-op。
 	forgetter.Forget(nil)
 	assert.Equal(t, []int64{50, 100, 50}, callback.snapshot())
 }
 
-// TestRateLimitingQueueImpl_PutWithLimited_ItemExponential 验证 G8 集成：
-// per-item 指数退避限流器驱动 PutWithLimited 按退避延迟入延迟堆，
-// 延迟到期前不可 Get，到期后由 scheduler 搬运、按入队顺序可 Get。
+// TestRateLimitingQueueImpl_PutWithLimited_ItemExponential 验证 per-item 指数退避限流：
+// 延迟到期前不可 Get，到期后按入队顺序可 Get。
 func TestRateLimitingQueueImpl_PutWithLimited_ItemExponential(t *testing.T) {
 	callback := &delayRecordingCallback{}
 	limiter := NewItemExponentialFailureRateLimiter(100*time.Millisecond, time.Second)
@@ -296,15 +293,15 @@ func TestRateLimitingQueueImpl_PutWithLimited_ItemExponential(t *testing.T) {
 	assert.NoError(t, q.PutWithLimited("k"))
 	assert.NoError(t, q.PutWithLimited("k"))
 
-	// 两次入堆的退避延迟为 100ms、200ms（指数增长）。
+	// 退避延迟指数增长：100ms、200ms。
 	assert.Equal(t, []int64{100, 200}, callback.snapshot())
 	assert.Equal(t, 2, q.Len(), "delayed items must be tracked in the delaying heap")
 
-	// 延迟未到期：不可 Get。
+	// 延迟未到期，不可 Get。
 	_, err := q.Get()
 	assert.ErrorIs(t, err, ErrQueueIsEmpty)
 
-	// 延迟到期并被搬运后，按入队顺序可依次 Get。
+	// 到期后按入队顺序可 Get。
 	var got []any
 	assert.Eventually(t, func() bool {
 		for len(got) < 2 {
@@ -320,8 +317,7 @@ func TestRateLimitingQueueImpl_PutWithLimited_ItemExponential(t *testing.T) {
 	assert.Equal(t, []any{"k", "k"}, got)
 }
 
-// TestRateLimitingQueueImpl_Forget_UnsupportedLimiter 验证限流器不支持 Forget
-// （Nop/Bucket）时，队列级 Forget 为安全 no-op，不 panic 也不影响后续入队。
+// TestRateLimitingQueueImpl_Forget_UnsupportedLimiter 验证不支持 Forget 的限流器下，Forget 为安全 no-op。
 func TestRateLimitingQueueImpl_Forget_UnsupportedLimiter(t *testing.T) {
 	for _, limiter := range []Limiter{NewNopRateLimiterImpl(), NewBucketRateLimiterImpl(100, 10)} {
 		q := NewRateLimitingQueue(NewRateLimitingQueueConfig().WithLimiter(limiter))
@@ -333,23 +329,20 @@ func TestRateLimitingQueueImpl_Forget_UnsupportedLimiter(t *testing.T) {
 		}
 
 		assert.NoError(t, q.PutWithLimited("k"))
-		forgetter.Forget("k") // no-op，不应 panic
+		forgetter.Forget("k") // no-op
 		assert.NoError(t, q.PutWithLimited("k"))
 
 		q.Shutdown()
 	}
 }
 
-// fixedWhenLimiter 始终返回固定等待时长，用于构造亚毫秒限流场景（#15a）。
+// fixedWhenLimiter 始终返回固定等待时长，用于构造亚毫秒限流场景。
 type fixedWhenLimiter struct{ d time.Duration }
 
 func (l *fixedWhenLimiter) When(any) time.Duration { return l.d }
 
-// TestRateLimitingQueueImpl_SubMillisecondDelay 复现 #15a：高速率限流器
-// （r>1000/s）返回亚毫秒等待时长，When(value).Milliseconds() 将其截断为 0
-// → 走 Put 直通，限流语义完全失效。
-// 修复前：500µs 限流的值立即可 Get（RED）；
-// 修复后：向上取整至 1ms 延迟入队，到期前不可 Get，到期经 puller 搬运后可 Get。
+// TestRateLimitingQueueImpl_SubMillisecondDelay 验证亚毫秒限流不被截断为零：
+// 延迟向上取整至 1ms，到期前不可 Get。
 func TestRateLimitingQueueImpl_SubMillisecondDelay(t *testing.T) {
 	q := NewRateLimitingQueue(NewRateLimitingQueueConfig().
 		WithLimiter(&fixedWhenLimiter{d: 500 * time.Microsecond}))
@@ -361,7 +354,7 @@ func TestRateLimitingQueueImpl_SubMillisecondDelay(t *testing.T) {
 	assert.ErrorIs(t, err, ErrQueueIsEmpty,
 		"sub-millisecond limited value must not be immediately gettable (#15a)")
 
-	// 延迟到期（1ms 向上取整 + puller 心跳上限 ~300ms）后最终可消费。
+	// 延迟到期后最终可消费。
 	var got any
 	assert.Eventually(t, func() bool {
 		v, getErr := q.Get()

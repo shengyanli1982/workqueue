@@ -142,12 +142,8 @@ func (q *delayingQueueImpl) Put(value any) error {
 }
 
 // putDirect 直通入队：绕过延迟堆直接委托内层 Put，全程计 inTransit 占位。
-// 增计数后复查 draining：增计数保证 drainedForShutdown 感知在途入队
-// （末次判定不会从"锁外检查通过后停摆"的间隙放行），复查拒绝线性化序
-// 在 drain 置位之后的入队，共同关闭"偷渡入内层后被 closeNow 静默丢弃"
-// 的 TOCTOU 窗口（协议镜像 timerQueueImpl.putDirect）。直通路径无法以
-// 锁内复查关闭窗口：持 q.lock 跨越 inner.Put 会使 OnPut 用户回调持锁
-// 触发，违反回调锁纪律。
+// 先增计数再复查 draining，共同关闭偷渡入内层后被 closeNow 静默丢弃的 TOCTOU 窗口。
+// 无法以锁内复查替代：持 q.lock 跨越 inner.Put 会使 OnPut 回调在锁内触发，违反回调锁纪律。
 func (q *delayingQueueImpl) putDirect(value any) error {
 	q.inTransit.Add(1)
 	if q.IsClosed() || q.draining.Load() {
@@ -162,10 +158,7 @@ func (q *delayingQueueImpl) putDirect(value any) error {
 
 // PutWithDelay 按相对延迟（毫秒）将元素入延迟堆，到期后由 scheduler 搬入内层队列。
 // 锁内复查 closed/draining 防止关停窗口丢失节点；仅当新项成为更早堆顶时唤醒 scheduler。
-//
-// delay ≤ 0 直通语义：元素已到期，绕过延迟堆直接入内层队列（等价于 Put，
-// 经 putDirect 计 inTransit 占位参与 drain 判定）。
-// 直通项不进堆，CancelDelay 对其恒返回 false；OnPut 由内层触发，OnDelay 不触发。
+// delay ≤ 0 时直通入内层队列（等价于 Put），不进堆，CancelDelay 对其恒返回 false。
 func (q *delayingQueueImpl) PutWithDelay(value any, delay int64) error {
 
 	if q.IsClosed() || q.draining.Load() {

@@ -7,7 +7,7 @@ import (
 	wkq "github.com/shengyanli1982/workqueue/v2"
 )
 
-// dependencyCallback 观察停放/搬回事件：OnPark/OnUnpark 均在锁外触发。
+// dependencyCallback 观察停放/搬回事件：OnPark/OnUnpark 在锁外触发。
 type dependencyCallback struct {
 	parked   int
 	unparked int
@@ -25,7 +25,7 @@ func (c *dependencyCallback) OnUnpark(value any) {
 	fmt.Printf("unparked (event arrived): %v\n", value)
 }
 
-// dependencies 模拟外部依赖就绪表：任务名 -> 依赖的数据源。
+// dependencies 模拟外部依赖的就绪状态：任务名 -> 依赖的数据源。
 var dependencies = map[string]string{
 	"task-report":  "data-sync",
 	"task-index":   "data-sync",
@@ -33,8 +33,8 @@ var dependencies = map[string]string{
 }
 
 func main() {
-	// ParkingLotQueue：外部信号驱动的显式停放/搬回——不计失败、无定时器、
-	// 无后台协程，与 Retry（失败驱动）/Delaying（时间驱动）/Leased（超时驱动）正交。
+	// ParkingLotQueue：由外部信号驱动的元素停放/搬回机制。
+	// 无定时器、无后台协程，与 Retry/Delaying/Leased 等队列正交。
 	cb := &dependencyCallback{}
 	config := wkq.NewParkingLotQueueConfig().WithCallback(cb)
 	config.WithValueIdempotent()
@@ -46,11 +46,10 @@ func main() {
 	_ = q.Put("task-index")
 	_ = q.Put("task-profile")
 
-	// 外部依赖就绪状态：data-sync 尚未完成。
+	// 模拟外部依赖状态：data-sync 尚未就绪。
 	readySources := map[string]bool{"user-db": true}
 
-	// 第一轮消费：依赖未就绪的任务停入停车场（Park 内部已完成 Done 等价簿记，
-	// 调用方不得再 Done），就绪的正常处理。
+	// 第一轮消费：依赖未就绪的任务停入停车场（Park 后无需再调 Done），就绪的正常处理。
 	fmt.Println("--- round 1: consume with data-sync NOT ready ---")
 	for q.Len() > 0 {
 		value, err := q.Get()
@@ -71,7 +70,7 @@ func main() {
 	fmt.Println("parked length:", q.LenParked()) // 2：task-report、task-index
 	fmt.Println("parked snapshot:", q.Parked())  // [task-report task-index]（停放 FIFO 序）
 
-	// 点名搬回：单个任务的依赖被外部事件提前满足。
+	// 单独搬回：某个任务的依赖提前就绪。
 	fmt.Println("--- event: task-index dependency resolved manually ---")
 	if q.Unpark("task-index") {
 		value, err := q.Get()
@@ -82,7 +81,7 @@ func main() {
 	}
 	fmt.Println("unpark miss returns false:", q.Unpark("task-index")) // 已搬回，未命中
 
-	// 批量搬回：data-sync 完成事件到来，剩余停放任务按 FIFO 序全部回队。
+	// 批量搬回：data-sync 就绪，剩余停放任务按 FIFO 序全部回队。
 	fmt.Println("--- event: data-sync completed, UnparkAll ---")
 	readySources["data-sync"] = true
 	fmt.Println("moved back:", q.UnparkAll()) // 1：仅剩 task-report
@@ -95,8 +94,8 @@ func main() {
 		q.Done(value)
 	}
 
-	// 关停语义：停放项不阻塞 ShutdownWithDrain，drain 期间 Park 放行；
-	// 关停时残留停放项被丢弃并计数（DiscardedParked 经可选接口断言暴露）。
+	// 关停语义：停放项不阻塞 ShutdownWithDrain；
+	// 关停时残留的停放项会被丢弃，可通过 DiscardedParked 查询数量。
 	fmt.Println("--- shutdown semantics: parked items never block drain ---")
 	_ = q.Put("task-late")
 	value, err := q.Get()

@@ -13,7 +13,7 @@ import (
 )
 
 // runWithCPUProfile 在 fn 执行窗口内采集 CPU profile，写入 pprof_output/。
-// 禁止与 -cpuprofile flag 同用。计时口径：setup 与收尾均在计时段外。
+// 禁止与 -cpuprofile flag 同用。
 func runWithCPUProfile(b *testing.B, name string, fn func()) {
 	b.StopTimer()
 

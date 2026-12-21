@@ -9,11 +9,7 @@ import (
 	"time"
 )
 
-// TestDelayingQueue_ShutdownWithDrain_ZeroLoss_DiscardUndue 覆盖延迟队列 drain 编排：
-// drain 等待期间到期的项被搬运并消费（零丢失），堆中未到期项按 Q4a 契约
-// 在最终关闭时丢弃并计入 discardedDelayed。
-// 用 1 个 in-flight（WithDrainTracking）项阻塞 drain 判定，确保 20ms 延迟项
-// 在判定完成前到期并被搬运。
+// 延迟队列 drain 编排：到期项被搬运消费（零丢失），未到期项按契约丢弃并计数。
 func TestDelayingQueue_ShutdownWithDrain_ZeroLoss_DiscardUndue(t *testing.T) {
 	cfg := NewDelayingQueueConfig()
 	cfg.WithDrainTracking()
@@ -39,7 +35,7 @@ func TestDelayingQueue_ShutdownWithDrain_ZeroLoss_DiscardUndue(t *testing.T) {
 		}
 	}
 
-	// in-flight 项：阻塞 drain 判定 ~80ms，给 20ms 延迟项留出到期搬运窗口。
+	// in-flight 项阻塞 drain 判定，给延迟项留出到期搬运窗口。
 	inFlightValue, err := q.Get()
 	if err != nil {
 		t.Fatalf("get: %v", err)
@@ -79,8 +75,7 @@ func TestDelayingQueue_ShutdownWithDrain_ZeroLoss_DiscardUndue(t *testing.T) {
 	}
 }
 
-// TestDelayingQueue_ShutdownWithDrain_RejectNewPut 覆盖 drain 期间新入队被拒绝、
-// IsClosed 保持 false、Get/Done 正常。
+// drain 期间新入队被拒绝，IsClosed 保持 false，Get/Done 正常。
 func TestDelayingQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	cfg := NewDelayingQueueConfig()
 	cfg.WithDrainTracking()
@@ -105,7 +100,7 @@ func TestDelayingQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 		errCh <- dq.ShutdownWithDrain(ctx)
 	}()
 
-	// draining 在 drain 入口同步置位；等待 goroutine 调度完成后再开始探测。
+	// 等待 drain 启动后再探测。
 	time.Sleep(20 * time.Millisecond)
 
 	if err := q.PutWithDelay(9, 10); !errors.Is(err, ErrQueueIsClosed) {
@@ -144,8 +139,7 @@ func TestDelayingQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	}
 }
 
-// TestDelayingQueue_ShutdownWithDrain_Timeout 覆盖无消费者时 drain 超时：
-// 返回 DeadlineExceeded，强制关闭，堆中项计入 discardedDelayed。
+// 无消费者时 drain 超时：返回 DeadlineExceeded，强制关闭，堆中项计入 discardedDelayed。
 func TestDelayingQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	q := NewDelayingQueue(NewDelayingQueueConfig())
 	if err := q.PutWithDelay(1, 10_000); err != nil {
@@ -170,7 +164,7 @@ func TestDelayingQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	}
 }
 
-// TestDelayingQueue_ShutdownWithDrain_ConcurrentShutdown 覆盖并发交错。
+// Shutdown 与 ShutdownWithDrain 并发交错。
 func TestDelayingQueue_ShutdownWithDrain_ConcurrentShutdown(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		q := NewDelayingQueue(NewDelayingQueueConfig())
@@ -204,9 +198,7 @@ func TestDelayingQueue_ShutdownWithDrain_ConcurrentShutdown(t *testing.T) {
 	}
 }
 
-// TestTimerQueue_ShutdownWithDrain_ZeroLoss_DiscardFuture 覆盖定时队列 drain 编排：
-// drain 等待期间到期的调度项被搬运并消费，未到期项在最终关闭时丢弃
-// （丢弃计数经 DiscardedScheduled 读取，契约见 ShutdownWithDrain 文档）。
+// 定时队列 drain 编排：到期项被搬运消费，未到期项在关闭时丢弃。
 func TestTimerQueue_ShutdownWithDrain_ZeroLoss_DiscardFuture(t *testing.T) {
 	cfg := NewTimerQueueConfig()
 	cfg.WithDrainTracking()
@@ -229,7 +221,7 @@ func TestTimerQueue_ShutdownWithDrain_ZeroLoss_DiscardFuture(t *testing.T) {
 		t.Fatalf("put after: %v", err)
 	}
 
-	// in-flight 项：阻塞 drain 判定，给 20ms 调度项留出到期搬运窗口。
+	// in-flight 项阻塞 drain 判定，给调度项留出到期窗口。
 	inFlightValue, err := q.Get()
 	if err != nil {
 		t.Fatalf("get: %v", err)
@@ -266,8 +258,7 @@ func TestTimerQueue_ShutdownWithDrain_ZeroLoss_DiscardFuture(t *testing.T) {
 	}
 }
 
-// TestTimerQueue_ShutdownWithDrain_RejectNewPut 覆盖 drain 期间 PutAt/PutAfter/Put
-// 被拒绝、IsClosed 保持 false、Get/Done 正常。
+// drain 期间 PutAt/PutAfter/Put 被拒绝，IsClosed 保持 false，Get/Done 正常。
 func TestTimerQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	cfg := NewTimerQueueConfig()
 	cfg.WithDrainTracking()
@@ -332,8 +323,7 @@ func TestTimerQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	}
 }
 
-// TestTimerQueue_ShutdownWithDrain_Timeout 覆盖无消费者时在队项未被消费：
-// drain 悬挂到 ctx 超时强制关闭（堆中未到期项一并丢弃）。
+// 无消费者时 drain 超时强制关闭，堆中未到期项一并丢弃。
 func TestTimerQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	q := NewTimerQueue(NewTimerQueueConfig())
 	if err := q.PutAfter(1, 10*time.Second); err != nil {
@@ -392,7 +382,7 @@ func TestTimerQueue_ShutdownWithDrain_ConcurrentShutdown(t *testing.T) {
 	}
 }
 
-// leaseConsumer 持续以租约方式消费并 Ack，直到队列关闭，返回消费计数。
+// 持续以租约方式消费并 Ack 直到队列关闭。
 func leaseConsumer(q LeasedQueue, consumed *atomic.Int64) {
 	for {
 		v, leaseID, err := q.GetWithLease(time.Second)
@@ -409,9 +399,7 @@ func leaseConsumer(q LeasedQueue, consumed *atomic.Int64) {
 	}
 }
 
-// TestLeasedQueue_ShutdownWithDrain_LeasesCleared 覆盖租约队列 drain 编排：
-// drain 条件 = 内层 drained ∧ leases 清空；reaper 照常回收过期租约并重入队，
-// 在租项归还消费后 drain 完成，零丢失。
+// 租约队列 drain 编排：drain 等待内层 drained 且 leases 清空，reaper 照常回收过期租约，零丢失。
 func TestLeasedQueue_ShutdownWithDrain_LeasesCleared(t *testing.T) {
 	cfg := NewLeasedQueueConfig().
 		WithLeaseDuration(30 * time.Millisecond).
@@ -425,7 +413,7 @@ func TestLeasedQueue_ShutdownWithDrain_LeasesCleared(t *testing.T) {
 		}
 	}
 
-	// 持有两个租约不 Ack：等待 reaper 过期回收 → 重入队 → 被消费。
+	// 持有两个租约不 Ack，等待 reaper 回收重入队后被消费。
 	for i := 0; i < 2; i++ {
 		if _, _, err := q.GetWithLease(30 * time.Millisecond); err != nil {
 			t.Fatalf("get with lease: %v", err)
@@ -457,8 +445,7 @@ func TestLeasedQueue_ShutdownWithDrain_LeasesCleared(t *testing.T) {
 	}
 }
 
-// TestLeasedQueue_ShutdownWithDrain_RejectNewPut 覆盖 drain 期间新 Put 被拒绝、
-// IsClosed 保持 false、GetWithLease/Ack 正常。
+// drain 期间新 Put 被拒绝，IsClosed 保持 false，GetWithLease/Ack 正常。
 func TestLeasedQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	q := NewLeasedQueue(NewLeasedQueueConfig())
 	if err := q.Put(1); err != nil {
@@ -521,8 +508,7 @@ func TestLeasedQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	}
 }
 
-// TestLeasedQueue_ShutdownWithDrain_TimeoutDiscardsResidualLeases 覆盖超时契约：
-// 残余租约随强制关闭丢弃（与现 Shutdown leases=nil 语义一致）。
+// drain 超时强制关闭，残余租约随关闭丢弃。
 func TestLeasedQueue_ShutdownWithDrain_TimeoutDiscardsResidualLeases(t *testing.T) {
 	cfg := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Hour).
@@ -579,8 +565,7 @@ func TestLeasedQueue_ShutdownWithDrain_ConcurrentShutdown(t *testing.T) {
 	}
 }
 
-// TestBoundedBlockingQueue_ShutdownWithDrain_ZeroLoss 覆盖有界阻塞队列 drain：
-// 在队项与 in-flight 项全部完成后关闭，零丢失。
+// 有界阻塞队列 drain：在队项与 in-flight 项全部完成后关闭，零丢失。
 func TestBoundedBlockingQueue_ShutdownWithDrain_ZeroLoss(t *testing.T) {
 	cfg := NewBoundedBlockingQueueConfig().WithCapacity(16)
 	cfg.WithDrainTracking()
@@ -629,8 +614,7 @@ func TestBoundedBlockingQueue_ShutdownWithDrain_ZeroLoss(t *testing.T) {
 	}
 }
 
-// TestBoundedBlockingQueue_ShutdownWithDrain_RejectNewPut 覆盖 drain 期间
-// Put/PutWithContext 被拒绝、IsClosed 保持 false、Get/GetWithContext 正常。
+// drain 期间 Put/PutWithContext 被拒绝，IsClosed 保持 false，Get/GetWithContext 正常。
 func TestBoundedBlockingQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	cfg := NewBoundedBlockingQueueConfig().WithCapacity(16)
 	cfg.WithDrainTracking()
@@ -692,8 +676,7 @@ func TestBoundedBlockingQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	}
 }
 
-// TestBoundedBlockingQueue_ShutdownWithDrain_WakesBlockedWaiters 覆盖超时强制
-// 关闭唤醒阻塞在槽位上的生产者（现有 closed channel 关闭路径）。
+// drain 超时强制关闭唤醒阻塞在槽位上的生产者。
 func TestBoundedBlockingQueue_ShutdownWithDrain_WakesBlockedWaiters(t *testing.T) {
 	q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(2))
 	if err := q.Put(1); err != nil {
@@ -730,7 +713,7 @@ func TestBoundedBlockingQueue_ShutdownWithDrain_WakesBlockedWaiters(t *testing.T
 	}
 }
 
-// TestBoundedBlockingQueue_ShutdownWithDrain_Timeout 覆盖无消费者时 drain 超时。
+// 无消费者时 drain 超时强制关闭。
 func TestBoundedBlockingQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	q := NewBoundedBlockingQueue(NewBoundedBlockingQueueConfig().WithCapacity(8))
 	for i := 0; i < 3; i++ {
@@ -785,8 +768,7 @@ func TestBoundedBlockingQueue_ShutdownWithDrain_ConcurrentShutdown(t *testing.T)
 	}
 }
 
-// TestPriorityQueue_ShutdownWithDrain_ZeroLoss 覆盖优先队列 drain：
-// 堆中项与内层 list 统一看待，全部可被 Get 消费后关闭，零丢失。
+// 优先队列 drain：堆中项与内层 list 统一消费后关闭，零丢失。
 func TestPriorityQueue_ShutdownWithDrain_ZeroLoss(t *testing.T) {
 	cfg := NewPriorityQueueConfig()
 	cfg.WithDrainTracking()
@@ -836,8 +818,7 @@ func TestPriorityQueue_ShutdownWithDrain_ZeroLoss(t *testing.T) {
 	}
 }
 
-// TestPriorityQueue_ShutdownWithDrain_RejectNewPut 覆盖 drain 期间
-// PutWithPriority/Put 被拒绝、Get/Done 正常。
+// drain 期间 PutWithPriority/Put 被拒绝，Get/Done 正常。
 func TestPriorityQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	cfg := NewPriorityQueueConfig()
 	cfg.WithDrainTracking()
@@ -900,7 +881,7 @@ func TestPriorityQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	}
 }
 
-// TestPriorityQueue_ShutdownWithDrain_Timeout 覆盖无消费者时 drain 超时。
+// 无消费者时 drain 超时强制关闭。
 func TestPriorityQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	q := NewPriorityQueue(NewPriorityQueueConfig())
 	if err := q.PutWithPriority(1, PRIORITY_NORMAL); err != nil {
@@ -919,8 +900,7 @@ func TestPriorityQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	}
 }
 
-// TestDeadLetterQueue_ShutdownWithDrain_ZeroLoss 覆盖死信队列 drain：
-// 主队列（死信存储区）drained 即视为完成。
+// 死信队列 drain：存储区 drained 即视为完成。
 func TestDeadLetterQueue_ShutdownWithDrain_ZeroLoss(t *testing.T) {
 	q := NewDeadLetterQueue(NewDeadLetterQueueConfig())
 
@@ -967,8 +947,7 @@ func TestDeadLetterQueue_ShutdownWithDrain_ZeroLoss(t *testing.T) {
 	}
 }
 
-// TestDeadLetterQueue_ShutdownWithDrain_RejectNewPut 覆盖 drain 期间
-// PutDead/Put 被拒绝、GetDead/AckDead 正常；drain 不等待死信被 Ack。
+// drain 期间 PutDead/Put 被拒绝，GetDead/AckDead 正常。
 func TestDeadLetterQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	q := NewDeadLetterQueue(NewDeadLetterQueueConfig())
 
@@ -1023,7 +1002,7 @@ func TestDeadLetterQueue_ShutdownWithDrain_RejectNewPut(t *testing.T) {
 	}
 }
 
-// TestDeadLetterQueue_ShutdownWithDrain_Timeout 覆盖无消费者时 drain 超时。
+// 无消费者时 drain 超时强制关闭。
 func TestDeadLetterQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	q := NewDeadLetterQueue(NewDeadLetterQueueConfig())
 	if err := q.PutDead(&DeadLetter{Payload: 1, SourceQueue: "test"}); err != nil {
@@ -1042,8 +1021,7 @@ func TestDeadLetterQueue_ShutdownWithDrain_Timeout(t *testing.T) {
 	}
 }
 
-// TestRetryQueue_ShutdownWithDrain_Delegate 覆盖重试队列 drain 委托：
-// 内层 DelayingQueue drained 后关闭并重置 attempts；drain 期间 Retry 被拒绝。
+// 重试队列 drain 委托：内层 drained 后关闭并重置 attempts；drain 期间 Retry 被拒绝。
 func TestRetryQueue_ShutdownWithDrain_Delegate(t *testing.T) {
 	q := NewRetryQueue(NewRetryQueueConfig())
 
@@ -1082,8 +1060,7 @@ func TestRetryQueue_ShutdownWithDrain_Delegate(t *testing.T) {
 	}
 }
 
-// TestRetryQueue_ShutdownWithDrain_RejectRetry 覆盖 drain 期间 Retry
-// （含 in-flight 重入队）被拒绝：与 Shutdown 语义一致，由调用方兜底处理。
+// drain 期间 Retry 被拒绝，由调用方兜底处理。
 func TestRetryQueue_ShutdownWithDrain_RejectRetry(t *testing.T) {
 	cfg := NewRetryQueueConfig()
 	cfg.WithDrainTracking()
@@ -1131,7 +1108,7 @@ func TestRetryQueue_ShutdownWithDrain_RejectRetry(t *testing.T) {
 	}
 }
 
-// TestRateLimitingQueue_ShutdownWithDrain_Delegate 覆盖限流队列 drain 委托。
+// 限流队列 drain 委托。
 func TestRateLimitingQueue_ShutdownWithDrain_Delegate(t *testing.T) {
 	q := NewRateLimitingQueue(NewRateLimitingQueueConfig())
 

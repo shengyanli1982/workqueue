@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// drainingOf 断言队列实现了可选接口 DrainingQueue（io.Closer 风格契约）。
+// 断言队列实现 DrainingQueue 接口。
 func drainingOf(t *testing.T, q Queue) DrainingQueue {
 	t.Helper()
 
@@ -23,9 +23,7 @@ func drainingOf(t *testing.T, q Queue) DrainingQueue {
 	return dq
 }
 
-// isDrainingCase 描述一种队列类型的排空状态可见性场景：
-// newQ 构造队列；seed 制造使 drain 判定悬挂的阻塞窗口；
-// release 消费被阻塞项使 drain 判定可完成。
+// 描述一种队列的 drain 状态可见性场景：newQ 构造队列，seed 制造阻塞窗口，release 解除阻塞。
 type isDrainingCase struct {
 	name    string
 	newQ    func() Queue
@@ -83,10 +81,9 @@ func isDrainingCases() []isDrainingCase {
 		{
 			name: "BatchingQueue",
 			newQ: func() Queue { return NewBatchingQueue(nil) },
-			seed: putOne, // 元素进入待批缓冲：drain 的强制成批投递内层后判定悬挂
+			seed: putOne, // 元素进入待批缓冲，drain 强制成批投递后判定悬挂
 			release: func(t *testing.T, q Queue) {
-				// 批粒度消费：drain-flush 与 release 存在并发时序，
-				// 经 Eventually 等待批可见后整批 Get+Done。
+				// 批粒度消费：等待批可见后整批 Get+Done。
 				var v any
 				require.Eventually(t, func() bool {
 					got, err := q.Get()
@@ -116,14 +113,14 @@ func TestIsDraining_DuringDrain(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			q := c.newQ()
 
-			// d) 可选接口类型断言。
+			// 接口类型断言。
 			dq := drainingOf(t, q)
 
 			// a) 初始未在排空。
 			assert.False(t, dq.IsDraining(), "fresh queue must not be draining")
 			assert.False(t, q.IsClosed())
 
-			// 制造 drain 判定悬挂的阻塞窗口。
+			// 制造 drain 阻塞窗口。
 			c.seed(t, q)
 
 			errCh := make(chan error, 1)
@@ -155,8 +152,7 @@ func TestIsDraining_DuringDrain(t *testing.T) {
 	}
 }
 
-// TestIsDraining_FalseAfterImmediateShutdown 覆盖经 Shutdown() 立即关闭的路径：
-// draining 从未置位，IsDraining 恒为 false 且 IsClosed 为 true。
+// Shutdown() 立即关闭：IsDraining 恒为 false，IsClosed 为 true。
 func TestIsDraining_FalseAfterImmediateShutdown(t *testing.T) {
 	for _, c := range isDrainingCases() {
 		t.Run(c.name, func(t *testing.T) {
@@ -171,10 +167,7 @@ func TestIsDraining_FalseAfterImmediateShutdown(t *testing.T) {
 	}
 }
 
-// TestParkingLotQueueImpl_UnparkRejectedDuringDrain drain 期间（draining 已置位、
-// closed 未置位）Unpark/UnparkAll 必须拒绝搬回：返回 false/0，元素滞留停放区，
-// 最终随关停经 clearParked 丢弃并计入 DiscardedParked（簿记闭环，绝不静默丢失）。
-// 白盒置位 draining 钉住 fast-path 的 drain 拒绝（与 Put 的 drain 拒绝对齐）。
+// drain 期间 Unpark/UnparkAll 必须拒绝搬回，元素滞留停放区，随关停丢弃并计数。
 func TestParkingLotQueueImpl_UnparkRejectedDuringDrain(t *testing.T) {
 	config := NewParkingLotQueueConfig()
 	config.WithValueIdempotent()
@@ -204,12 +197,7 @@ func TestParkingLotQueueImpl_UnparkRejectedDuringDrain(t *testing.T) {
 		"parked elements rejected during drain must be discarded and counted at close")
 }
 
-// TestParkingLotQueueImpl_UnparkDrainWindow_RejectedUnderLock 钉住 P1 TOCTOU 修复
-// 的锁内复查半边：Unpark 通过 fast-path 后阻塞在锁上，窗口内 ShutdownWithDrain
-// 置位 draining 且 waitForDrain 同锁阻塞；解锁后 Unpark 的锁内复查必须拒绝
-// （镜像 TestDelayingQueueImpl_PutWithDelay_DrainWindow_RejectedUnderLock 的
-// 持锁冻结钉住模式）。修复前该窗口的 Unpark 返回 true 并把元素搬回主队列，
-// 随后被 closeNow 静默清空（既未消费也不计入 DiscardedParked）。
+// 钉住 P1 TOCTOU 修复：Unpark 通过 fast-path 后在 drain 窗口内取得锁时，锁内复查必须拒绝。
 func TestParkingLotQueueImpl_UnparkDrainWindow_RejectedUnderLock(t *testing.T) {
 	config := NewParkingLotQueueConfig()
 	config.WithValueIdempotent()
@@ -220,19 +208,19 @@ func TestParkingLotQueueImpl_UnparkDrainWindow_RejectedUnderLock(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, q.Park(v))
 
-	// 持有内层锁，冻结 Unpark 在锁外 fast-path 之后、锁内复查之前。
+	// 持内层锁冻结 Unpark 在 fast-path 与锁内复查之间。
 	q.lock.Lock()
 
 	unparked := make(chan bool, 1)
 	go func() { unparked <- q.Unpark("victim") }()
-	// 等待 Unpark 通过 fast-path 并阻塞在 q.lock 上。
+	// 等待 Unpark 通过 fast-path 并阻塞在锁上。
 	time.Sleep(100 * time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	drainDone := make(chan error, 1)
 	go func() { drainDone <- q.ShutdownWithDrain(ctx) }()
-	// 等待 draining 置位：isDrained 阻塞在测试持有的锁上，drain 窗口被冻结张开。
+	// 等待 draining 置位，drain 窗口冻结张开。
 	time.Sleep(100 * time.Millisecond)
 	require.True(t, q.IsDraining(), "drain must be in progress (blocked on the test-held lock)")
 
@@ -254,13 +242,7 @@ func TestParkingLotQueueImpl_UnparkDrainWindow_RejectedUnderLock(t *testing.T) {
 	assert.Zero(t, q.LenParked())
 }
 
-// TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss 并发压力回归（P1 drain
-// TOCTOU）：填充停放区后持续 Park↔Unpark churn，并发触发 ShutdownWithDrain 与
-// Unpark/UnparkAll。断言遵循并发聚合不变量教训（不断言全局序，只断言簿记守恒）：
-// 每个值终态要么被消费（Get 交付），要么滞留停放区随关停计入 DiscardedParked，
-// 即 |consumed| + DiscardedParked == 值总数。修复前 Unpark 可能在 drain 的
-// 末次 isDrained 轮询放行后、closeNow 前把元素偷渡回主队列，被静默清空
-// （既未消费也不计数），守恒式被打破。
+// 并发压力回归（P1 drain TOCTOU）：Park↔Unpark churn 与 ShutdownWithDrain 并发，断言守恒式 consumed + DiscardedParked == 值总数。
 func TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss(t *testing.T) {
 	const (
 		iterations = 50
@@ -268,7 +250,7 @@ func TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss(t *testing.T) {
 		maxParks   = 2 // 每值至多 Park 回循环的次数：保证 churn 有界收敛
 	)
 
-	// 跨迭代累计成功搬回次数：证明竞态路径被真实行使（测试非空转）。
+	// 累计成功搬回次数，证明竞态路径被真实行使。
 	var unparkOKTotal atomic.Int64
 
 	for iter := 0; iter < iterations; iter++ {
@@ -278,7 +260,7 @@ func TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss(t *testing.T) {
 		bq := q.(BlockingGetQueue)
 		dq := q.(interface{ DiscardedParked() int64 })
 
-		// 填充：循环 {Put→Get→Park}，全部值进入停放区。
+		// 填充：全部值进入停放区。
 		keys := make([]string, valueCount)
 		for i := range keys {
 			keys[i] = "v" + strconv.Itoa(i)
@@ -288,10 +270,7 @@ func TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss(t *testing.T) {
 			require.NoError(t, q.Park(got))
 		}
 
-		// 消费者：阻塞消费；Park 额度内的值循环回停放区（供 unparker 搬回），
-		// 额度耗尽或 Park 被拒（关停窗口）后 Done 并计入 consumed。
-		// consumed/parkLeft 仅本 goroutine 访问，免锁；主协程经 consumerDone
-		// 建立 happens-before 后聚合读取。
+		// 消费者：阻塞消费，Park 额度内循环回停放区，额度耗尽后 Done 计入 consumed。
 		consumed := make(map[string]bool, valueCount)
 		parkLeft := make(map[string]int, valueCount)
 		for _, k := range keys {
@@ -317,8 +296,7 @@ func TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss(t *testing.T) {
 			}
 		}()
 
-		// Unpark churn：持续把停放值搬回主队列（Unpark 点名 + UnparkAll 混合），
-		// 使 drain 判定窗口全程被搬回/停放交错覆盖；队列关闭后退出。
+		// Unpark churn：持续搬回停放值，覆盖 drain 窗口；队列关闭后退出。
 		liveChurn := make(chan struct{})
 		var liveOnce sync.Once
 		stopUnpark := make(chan struct{})
@@ -349,7 +327,7 @@ func TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss(t *testing.T) {
 			}
 		}()
 
-		// 等 churn 活跃（至少一次成功搬回）后再触发 drain，确保窗口重叠。
+		// 等 churn 活跃后再触发 drain，确保窗口重叠。
 		select {
 		case <-liveChurn:
 		case <-time.After(5 * time.Second):
@@ -369,8 +347,7 @@ func TestParkingLotQueueImpl_UnparkDrainRace_NoSilentLoss(t *testing.T) {
 			t.Fatalf("iter %d: consumer did not exit after close", iter)
 		}
 
-		// 聚合守恒：consumed 与丢弃计数互斥且完备——已消费（Done）的值关停时
-		// 不可能仍在停放区；停放区被计数的值不可能同时被消费。
+		// 聚合守恒：consumed 与 DiscardedParked 互斥且完备。
 		assert.Equalf(t, valueCount, len(consumed)+int(dq.DiscardedParked()),
 			"iter %d: silent loss detected: consumed=%v discarded=%d",
 			iter, consumed, dq.DiscardedParked())

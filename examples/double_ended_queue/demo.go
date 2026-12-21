@@ -7,8 +7,8 @@ import (
 )
 
 func main() {
-	// DoubleEndedQueue（别名 Deque）：Put/Get 为 FIFO 方向（队尾入、队首出），
-	// PutFront/GetBack 提供队首插入与队尾弹出，四个方向协同工作。
+	// DoubleEndedQueue（别名 Deque）：支持两端操作的双端队列。
+	// Put/Get 为 FIFO 方向（队尾入、队首出），PutFront/GetBack 提供反方向操作。
 	q := wkq.NewDoubleEndedQueue(wkq.NewQueueConfig())
 	defer q.Shutdown()
 
@@ -18,7 +18,7 @@ func main() {
 
 	fmt.Println("sequence (front->back):", q.Values()) // [front middle back]
 
-	// Get 从队首弹出，GetBack 从队尾弹出。
+	// Get 从队首取出，GetBack 从队尾取出。
 	if front, err := q.Get(); err == nil {
 		fmt.Println("Get (front):", front) // front
 		q.Done(front)

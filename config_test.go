@@ -10,8 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// legacyRetryKey 是 P1-1 类型特化优化前的默认 keyFunc 实现，
-// 作为等价性断言的金标准：特化快路径的输出必须与其逐字节一致。
+// legacyRetryKey 是类型特化优化前的默认 keyFunc，用作等价性断言基准。
 func legacyRetryKey(value any) string {
 	if value == nil {
 		return ""
@@ -77,7 +76,7 @@ func TestDefaultRetryKeyFunc_Equivalence_Bool(t *testing.T) {
 	assertKeyEquivalence(t, []bool{true, false})
 }
 
-// eqFallbackStruct 验证非特化类型仍走 Sprintf 回退路径且输出不变。
+// 验证非特化类型走 Sprintf 回退路径，输出不变。
 type eqFallbackStruct struct {
 	name string
 	age  int
@@ -94,13 +93,12 @@ func TestDefaultRetryKeyFunc_Equivalence_FallbackTypes(t *testing.T) {
 	})
 }
 
-// TestDefaultRetryKeyFunc_Equivalence_Random 属性测试：每类型 1000 个随机值，
-// 特化路径输出必须与 fmt.Sprintf("%T:%#v") 逐字节一致。
+// 属性测试：每类型 1000 个随机值，验证特化路径与 Sprintf 输出一致。
 func TestDefaultRetryKeyFunc_Equivalence_Random(t *testing.T) {
 	rng := rand.New(rand.NewSource(20260912))
 
 	for i := 0; i < 1000; i++ {
-		// 随机字符串：全长域字节（含非法 UTF-8 序列）。
+		// 随机字符串：全字节域（含非法 UTF-8）。
 		n := rng.Intn(33)
 		buf := make([]byte, n)
 		for j := range buf {
