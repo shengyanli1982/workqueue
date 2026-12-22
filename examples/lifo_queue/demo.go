@@ -9,7 +9,7 @@ import (
 
 func main() {
 	// LIFOQueue（别名 Stack）：后进先出，最近入队的元素最先被消费。
-	// 适用于回溯、深度优先遍历、撤销栈等按插入逆序消费的场景。
+	// 适用于回溯、深度优先遍历、撤销操作等场景。
 	q := wkq.NewLIFOQueue(wkq.NewQueueConfig())
 	defer q.Shutdown()
 
@@ -17,7 +17,7 @@ func main() {
 	_ = q.Put("task-2")
 	_ = q.Put("task-3")
 
-	// 入队顺序 task-1 -> task-2 -> task-3，出队顺序为逆序：task-3 -> task-2 -> task-1。
+	// 入队顺序 task-1 -> task-2 -> task-3，出队为逆序：task-3 -> task-2 -> task-1。
 	for {
 		value, err := q.Get()
 		if err != nil {
@@ -30,8 +30,8 @@ func main() {
 		q.Done(value)
 	}
 
-	// Stack 是 LIFOQueue 的别名，NewStack 与 NewLIFOQueue 行为等同。
-	var s wkq.Stack = wkq.NewStack(nil)
+	// Stack 是 LIFOQueue 的别名，NewStack 与 NewLIFOQueue 等价。
+	s := wkq.NewStack(nil)
 	defer s.Shutdown()
 	_ = s.Put(1)
 	_ = s.Put(2)

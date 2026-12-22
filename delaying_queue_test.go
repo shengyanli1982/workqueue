@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// waitForDelivery 轮询 Get 直到取出元素或超时，供事件驱动唤醒相关测试复用。
+// 轮询 Get 直到取出元素或超时。
 func waitForDelivery(t *testing.T, q DelayingQueue, timeout time.Duration) (any, error) {
 	t.Helper()
 
@@ -315,23 +315,23 @@ func TestDelayingQueueImpl_ConcurrentShutdown(t *testing.T) {
 	assert.ErrorIs(t, err, ErrQueueIsClosed, "Put after shutdown should return ErrQueueIsClosed")
 }
 
-// TestDelayingQueueImpl_ShutdownLatency 验证 Shutdown 能立即唤醒 puller，无须等待心跳。
+// 验证 Shutdown 立即唤醒 puller，无须等待心跳。
 func TestDelayingQueueImpl_ShutdownLatency(t *testing.T) {
 	q := NewDelayingQueue(nil)
 
-	// 等待 puller 进入心跳阻塞状态。
+	// 等待 puller 进入心跳阻塞。
 	time.Sleep(20 * time.Millisecond)
 
 	start := time.Now()
 	q.Shutdown()
 	elapsed := time.Since(start)
 
-	// Shutdown 应在远低于心跳周期内完成。
+	// Shutdown 应远快于心跳周期。
 	assert.Less(t, elapsed, 100*time.Millisecond,
 		"Shutdown should complete quickly without waiting for the 300ms heartbeat ticker")
 }
 
-// TestDelayingQueueImpl_PutWithDelay_RejectsAfterShutdown Shutdown 后 PutWithDelay 返回 ErrQueueIsClosed，堆无残留。
+// Shutdown 后 PutWithDelay 返回 ErrQueueIsClosed，堆无残留。
 func TestDelayingQueueImpl_PutWithDelay_RejectsAfterShutdown(t *testing.T) {
 	q := NewDelayingQueue(nil)
 
@@ -349,13 +349,12 @@ func TestDelayingQueueImpl_PutWithDelay_RejectsAfterShutdown(t *testing.T) {
 	assert.Zero(t, leaked, "heap should not retain nodes after Shutdown")
 }
 
-// TestDelayingQueueImpl_PutWithDelay_ShutdownRace_NoLeakedNodes 并发压力测试（D3）：
-// PutWithDelay × Shutdown 竞态下验证零丢项、堆无幽灵节点。
+// 并发压力测试：PutWithDelay × Shutdown 竞态，验证零丢项、堆无幽灵节点。
 func TestDelayingQueueImpl_PutWithDelay_ShutdownRace_NoLeakedNodes(t *testing.T) {
 	const (
 		rounds      = 1024
 		producers   = 16
-		longDelayMs = int64(3600_000) // 1 小时：确保堆状态可用于事后检验
+		longDelayMs = int64(3600_000) // 1 小时，确保堆状态可事后检验
 	)
 
 	for round := 0; round < rounds; round++ {
@@ -394,15 +393,14 @@ func TestDelayingQueueImpl_PutWithDelay_ShutdownRace_NoLeakedNodes(t *testing.T)
 	}
 }
 
-// TestDelayingQueueImpl_DelayPrecision 验证 G10 精确 timer 延迟偏差：
-// 20ms 延迟项在 200ms 内必达，偏差 < 100ms。
+// 验证 timer 延迟精度：20ms 延迟项在 200ms 内必达，偏差 < 100ms。
 func TestDelayingQueueImpl_DelayPrecision(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
 
 	const declared = int64(20)
 
-	// 等待搬运协程进入空闲状态。
+	// 等待搬运协程进入空闲。
 	time.Sleep(50 * time.Millisecond)
 
 	start := time.Now()
@@ -418,8 +416,7 @@ func TestDelayingQueueImpl_DelayPrecision(t *testing.T) {
 	q.Done(value)
 }
 
-// TestDelayingQueueImpl_InstantWake 验证 G10 事件驱动：
-// 空闲队列被 PutWithDelay 经 notifyWake 即时唤醒搬运。
+// 验证事件驱动唤醒：空闲队列 PutWithDelay 即时触发搬运。
 func TestDelayingQueueImpl_InstantWake(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
@@ -437,7 +434,7 @@ func TestDelayingQueueImpl_InstantWake(t *testing.T) {
 	q.Done(value)
 }
 
-// TestDelayingQueueImpl_CancelDelay 堆内未到期项被移除，重复取消返回 false。
+// 堆内未到期项可被取消，重复取消返回 false。
 func TestDelayingQueueImpl_CancelDelay(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
@@ -451,7 +448,7 @@ func TestDelayingQueueImpl_CancelDelay(t *testing.T) {
 	assert.False(t, q.CancelDelay("cancel-me"), "second cancel on the same item must miss")
 }
 
-// TestDelayingQueueImpl_CancelDelay_NotFound 未入堆的 value 返回 false。
+// 未入堆的值取消返回 false。
 func TestDelayingQueueImpl_CancelDelay_NotFound(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
@@ -463,7 +460,7 @@ func TestDelayingQueueImpl_CancelDelay_NotFound(t *testing.T) {
 	assert.Equal(t, 1, q.Len(), "unrelated in-heap item must survive")
 }
 
-// TestDelayingQueueImpl_CancelDelay_NoDelivery 取消后不发生投递。
+// 取消后的项不被投递。
 func TestDelayingQueueImpl_CancelDelay_NoDelivery(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
@@ -479,7 +476,7 @@ func TestDelayingQueueImpl_CancelDelay_NoDelivery(t *testing.T) {
 	assert.Equal(t, 0, q.Len())
 }
 
-// TestDelayingQueueImpl_CancelDelay_AfterDelivery 已搬运的项不可再取消。
+// 已搬入内层的项不可再取消。
 func TestDelayingQueueImpl_CancelDelay_AfterDelivery(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
@@ -495,7 +492,7 @@ func TestDelayingQueueImpl_CancelDelay_AfterDelivery(t *testing.T) {
 	q.Done(value)
 }
 
-// TestDelayingQueueImpl_CancelDelay_AfterShutdown 关停后取消返回 false。
+// Shutdown 后取消返回 false。
 func TestDelayingQueueImpl_CancelDelay_AfterShutdown(t *testing.T) {
 	q := NewDelayingQueue(nil)
 
@@ -506,7 +503,7 @@ func TestDelayingQueueImpl_CancelDelay_AfterShutdown(t *testing.T) {
 		"cancel must return false after Shutdown discarded the heap")
 }
 
-// TestDelayingQueueImpl_CancelDelay_NonComparableValue 不可比较值走 reflect.DeepEqual 匹配。
+// 不可比较值通过 reflect.DeepEqual 匹配取消。
 func TestDelayingQueueImpl_CancelDelay_NonComparableValue(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
@@ -516,7 +513,7 @@ func TestDelayingQueueImpl_CancelDelay_NonComparableValue(t *testing.T) {
 	assert.Equal(t, 0, q.Len())
 }
 
-// TestDelayingQueueImpl_CancelDelay_Concurrent 高并发竞态压力测试，验证关停后堆零残留。
+// 高并发竞态压力测试，验证 Shutdown 后堆零残留。
 func TestDelayingQueueImpl_CancelDelay_Concurrent(t *testing.T) {
 	const (
 		rounds  = 64
@@ -557,8 +554,7 @@ func TestDelayingQueueImpl_CancelDelay_Concurrent(t *testing.T) {
 	}
 }
 
-// TestDelayingQueueImpl_ShutdownDiscardsUndueItems Q4a 关停丢弃契约：
-// Shutdown 丢弃未到期延迟项，不可被 Get、HeapRange 不可见。
+// Shutdown 丢弃未到期延迟项，Get 不可取、HeapRange 不可见。
 func TestDelayingQueueImpl_ShutdownDiscardsUndueItems(t *testing.T) {
 	q := NewDelayingQueue(nil)
 
@@ -586,7 +582,7 @@ func TestDelayingQueueImpl_ShutdownDiscardsUndueItems(t *testing.T) {
 		"discardedDelayed must count exactly the undue items dropped at Shutdown")
 }
 
-// TestDelayingQueueImpl_DiscardedDelayed #15b：DiscardedDelayed() 读取关停时丢弃的延迟项计数。
+// 验证 DiscardedDelayed() 返回 Shutdown 时丢弃的延迟项计数。
 func TestDelayingQueueImpl_DiscardedDelayed(t *testing.T) {
 	q := NewDelayingQueue(nil)
 
@@ -594,10 +590,10 @@ func TestDelayingQueueImpl_DiscardedDelayed(t *testing.T) {
 	dq, ok := q.(interface{ DiscardedDelayed() int64 })
 	assert.True(t, ok, "delaying queue must expose DiscardedDelayed via optional interface")
 
-	// 关停前为 0。
+	// Shutdown 前为 0。
 	assert.Zero(t, dq.DiscardedDelayed(), "fresh queue must report zero discarded")
 
-	// 放入未到期项后 Shutdown，按 Q4a 契约丢弃并计数。
+	// 放入未到期项后 Shutdown，丢弃并计数。
 	assert.NoError(t, q.PutWithDelay("undue", 3600_000))
 	q.Shutdown()
 
@@ -605,7 +601,7 @@ func TestDelayingQueueImpl_DiscardedDelayed(t *testing.T) {
 		"DiscardedDelayed must count the undue item dropped at Shutdown")
 }
 
-// TestDelayingQueueImpl_BatchDelivery 验证超 128 项同到期时分批搬运，不丢不重。
+// 超 128 项同时到期时分批搬运，不丢不重。
 func TestDelayingQueueImpl_BatchDelivery(t *testing.T) {
 	q := NewDelayingQueue(nil)
 	defer q.Shutdown()
@@ -631,8 +627,7 @@ func TestDelayingQueueImpl_BatchDelivery(t *testing.T) {
 		"300 items due at the same instant must all be delivered across multiple 128-item batches")
 }
 
-// TestDelayingQueueImpl_Scheduler_SilentExitOnClosedInner 钉住 P2-2：
-// scheduler 搬运时内层已关停应静默退出，不触发 OnPullError。
+// 钉住 P2-2：scheduler 搬运时内层已关停应静默退出，不触发 OnPullError。
 func TestDelayingQueueImpl_Scheduler_SilentExitOnClosedInner(t *testing.T) {
 	callback := &testDelayingQueueCallback{}
 	config := NewDelayingQueueConfig().WithCallback(callback)
@@ -667,8 +662,7 @@ func TestDelayingQueueImpl_Scheduler_SilentExitOnClosedInner(t *testing.T) {
 	assert.Zero(t, pullErrors, "shutdown-window transport failure must not fire OnPullError")
 }
 
-// TestDelayingQueueImpl_Scheduler_EarlyExitFinalizesBatchResidue 钉住 P2-1：
-// scheduler 早退时必须收尾批次剩余节点（递减 inTransit、归还节点池、计入 discardedDelayed）。
+// 钉住 P2-1：scheduler 早退时必须收尾批次剩余节点。
 func TestDelayingQueueImpl_Scheduler_EarlyExitFinalizesBatchResidue(t *testing.T) {
 	callback := &testDelayingQueueCallback{}
 	config := NewDelayingQueueConfig().WithCallback(callback)

@@ -36,22 +36,22 @@ func main() {
 	demoIsDraining()
 }
 
-// demoIsDraining 演示 DrainingQueue 可选接口的三态语义：
-//   - drain 进行中：IsDraining=true ∧ IsClosed=false，Put 被拒绝；
-//   - drain 完成后：IsDraining 与 IsClosed 均为 true；
-//   - Shutdown() 立即关闭：IsDraining 恒为 false。
+// demoIsDraining 演示 DrainingQueue 可选接口的三种状态：
+//   - drain 进行中：IsDraining=true, IsClosed=false，Put 被拒绝
+//   - drain 完成后：IsDraining 和 IsClosed 均为 true
+//   - Shutdown() 立即关闭：IsDraining 始终为 false
 //
-// 时序由 channel 同步保证确定性，不依赖 sleep。
+// 时序由 channel 同步保证，不依赖 sleep。
 func demoIsDraining() {
 	q := wkq.NewQueue(wkq.NewQueueConfig().WithValueIdempotent())
 
-	// DrainingQueue 为可选接口，调用方经类型断言使用。
+	// DrainingQueue 是可选接口，需要类型断言后使用。
 	dq, ok := q.(wkq.DrainingQueue)
 	if !ok {
 		fmt.Println("queue does not implement DrainingQueue")
 		return
 	}
-	// 阻塞消费与优雅关停均为可选接口，标准队列实现均支持。
+	// 阻塞消费和优雅关停都是可选接口，标准队列均支持。
 	bq := q.(wkq.BlockingGetQueue)
 	drainable := q.(wkq.DrainableQueue)
 
@@ -59,7 +59,7 @@ func demoIsDraining() {
 	release := make(chan struct{})
 	workerDone := make(chan struct{})
 
-	// worker：消费种子项后阻塞等待 release，释放后继续消费助力 drain 完成。
+	// worker：消费种子项后阻塞等待 release，释放后继续消费以推动 drain 完成。
 	go func() {
 		defer close(workerDone)
 		ctx := context.Background()
@@ -86,10 +86,10 @@ func demoIsDraining() {
 		fmt.Println("put seed failed:", err)
 		return
 	}
-	// 等待 worker 消费种子项，此时队列与处理中集合均为空。
+	// 等待 worker 消费种子项，此时队列和处理中集合均为空。
 	<-seedTaken
 
-	// 待处理项须在 ShutdownWithDrain 之前入队，drain 才不会立即完成。
+	// 待处理项需要在 ShutdownWithDrain 之前入队，否则 drain 会立即完成。
 	if err := q.Put("drain-pending"); err != nil {
 		fmt.Println("put pending failed:", err)
 		return
@@ -103,7 +103,7 @@ func demoIsDraining() {
 		drainDone <- drainable.ShutdownWithDrain(drainCtx)
 	}()
 
-	// 轮询等待进入 drain 窗口，带超时上限。
+	// 轮询等待进入 drain 状态，带超时保护。
 	deadline := time.Now().Add(2 * time.Second)
 	for !(dq.IsDraining() && !q.IsClosed()) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -121,7 +121,7 @@ func demoIsDraining() {
 		fmt.Println("put during drain rejected with ErrQueueIsClosed")
 	}
 
-	// 释放 worker 消费待处理项，队列清空后 drain 完成并关闭。
+	// 释放 worker 继续消费，队列清空后 drain 完成并关闭。
 	close(release)
 	if err := <-drainDone; err != nil {
 		fmt.Println("drain failed:", err)
@@ -131,7 +131,7 @@ func demoIsDraining() {
 	<-workerDone
 	fmt.Printf("after drain: IsDraining=%v, IsClosed=%v\n", dq.IsDraining(), q.IsClosed())
 
-	// Shutdown() 立即关闭：IsDraining 恒为 false。
+	// Shutdown() 立即关闭：IsDraining 始终为 false。
 	immediate := wkq.NewQueue(wkq.NewQueueConfig())
 	idq, ok := immediate.(wkq.DrainingQueue)
 	if !ok {

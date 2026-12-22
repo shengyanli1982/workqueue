@@ -10,7 +10,7 @@ func toUnsafePtr(lp *List) unsafe.Pointer {
 	return unsafe.Pointer(lp)
 }
 
-// List 是双向链表，支持 O(1) 头尾访问、插入删除、移动交换。节点通过 parentRef 实现 O(1) 归属判断。
+// List 是双向链表，支持 O(1) 头尾访问与归属判断。
 type List struct {
 	head, tail *Node
 	count      int64
@@ -28,8 +28,7 @@ func (l *List) Front() *Node { return l.head }
 // Back 返回尾节点，空时返回 nil。
 func (l *List) Back() *Node { return l.tail }
 
-// PushBack 将节点追加到链表尾部。节点已在当前链表中时执行移动；
-// 调用方须保证节点已脱离其他链表（NodePool 回收路径已保证）。
+// PushBack 将节点追加到链表尾部，已在当前链表中时执行移动。
 func (l *List) PushBack(node *Node) {
 	if node == nil {
 		return
@@ -59,8 +58,7 @@ func (l *List) PushBack(node *Node) {
 	l.count++
 }
 
-// PushFront 将节点插入链表头部。节点已在当前链表中时执行移动；
-// 调用方须保证节点已脱离其他链表（NodePool 回收路径已保证）。
+// PushFront 将节点插入链表头部，已在当前链表中时执行移动。
 func (l *List) PushFront(node *Node) {
 	if node == nil {
 		return
@@ -415,7 +413,7 @@ func (l *List) Slice() []any {
 	return nodes
 }
 
-// Cleanup 清空链表引用，重置为空状态。节点本身不会被释放。
+// Cleanup 清空链表引用，不释放节点。
 func (l *List) Cleanup() {
 	l.head = nil
 	l.tail = nil

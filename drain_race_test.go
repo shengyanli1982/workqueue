@@ -11,27 +11,25 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestDelayingQueueImpl_PutWithDelay_DrainWindow_RejectedUnderLock 钉住 P1-1：
-// drain 窗口内 PutWithDelay 必须被锁内 draining 复查拒绝，不得静默接受后丢弃。
+// 钉住 P1-1：drain 窗口内 PutWithDelay 必须被锁内 draining 复查拒绝。
 func TestDelayingQueueImpl_PutWithDelay_DrainWindow_RejectedUnderLock(t *testing.T) {
 	config := NewDelayingQueueConfig()
 	config.WithDrainTracking()
 	q := NewDelayingQueue(config).(*delayingQueueImpl)
 
-	// blocker：已 Get 未 Done 的在途项，drainTracking 下 drain 判定持续阻塞，
-	// 保证“drain 已开始但未完成”的时序由测试掌控。
+	// blocker：在途项保持 drain 张开，控制 drain 时序。
 	assert.NoError(t, q.Put("blocker"))
 	blocker, err := q.Get()
 	assert.NoError(t, err)
 
-	// 持有堆锁，冻结生产者在锁外检查之后、锁内复查之前。
+	// 持锁冻结生产者在锁外检查与锁内复查之间。
 	q.lock.Lock()
 
 	putErr := make(chan error, 1)
 	go func() {
 		putErr <- q.PutWithDelay("victim", 3600_000)
 	}()
-	// 等待生产者通过锁外检查并阻塞在 q.lock 上。
+	// 等待生产者通过锁外检查并阻塞在锁上。
 	time.Sleep(100 * time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -63,8 +61,7 @@ func TestDelayingQueueImpl_PutWithDelay_DrainWindow_RejectedUnderLock(t *testing
 	assert.True(t, q.IsClosed())
 }
 
-// TestTimerQueueImpl_PutAt_DrainWindow_RejectedUnderLock P1-1 timer 侧钉住：
-// drain 窗口内 PutAt 必须被锁内 draining 复查拒绝。
+// 钉住 P1-1（timer 侧）：drain 窗口内 PutAt 必须被锁内 draining 复查拒绝。
 func TestTimerQueueImpl_PutAt_DrainWindow_RejectedUnderLock(t *testing.T) {
 	config := NewTimerQueueConfig()
 	config.WithDrainTracking()
@@ -108,9 +105,7 @@ func TestTimerQueueImpl_PutAt_DrainWindow_RejectedUnderLock(t *testing.T) {
 	assert.True(t, q.IsClosed())
 }
 
-// TestDelayingQueueImpl_PutWithDelay_ShutdownWithDrain_Concurrent P1-1 并发压力钉住：
-// 多生产者 PutWithDelay(delay=0) 与 ShutdownWithDrain 并发，断言 accepted==delivered
-// 且 DiscardedDelayed==0。防空转屏障保证每轮有真实基数。
+// 钉住 P1-1 并发压力：多生产者 PutWithDelay(delay=0) 与 ShutdownWithDrain 并发，断言 accepted==delivered 且无丢弃。
 func TestDelayingQueueImpl_PutWithDelay_ShutdownWithDrain_Concurrent(t *testing.T) {
 	const (
 		rounds    = 64
@@ -126,7 +121,7 @@ func TestDelayingQueueImpl_PutWithDelay_ShutdownWithDrain_Concurrent(t *testing.
 		config.WithDrainTracking()
 		q := NewDelayingQueue(config).(*delayingQueueImpl)
 
-		// blocker：在途项，drain 首次判定与放行由主 goroutine 掌控。
+		// blocker：在途项，控制 drain 放行时序。
 		assert.NoError(t, q.Put(fmt.Sprintf("round-%d-blocker", round)))
 		blocker, err := q.Get()
 		assert.NoError(t, err)
@@ -175,7 +170,7 @@ func TestDelayingQueueImpl_PutWithDelay_ShutdownWithDrain_Concurrent(t *testing.
 			}(i)
 		}
 
-		// 屏障：等待全部生产者首项已接受，保证核算有真实基数。
+		// 屏障：等待全部生产者首项被接受，保证非空转。
 		for i := 0; i < producers; i++ {
 			<-firstAccepted
 		}
@@ -190,7 +185,7 @@ func TestDelayingQueueImpl_PutWithDelay_ShutdownWithDrain_Concurrent(t *testing.
 			drainErr <- err
 		}()
 
-		// 让 drain 首次判定命中 blocker 后再放行。
+		// 等 drain 首次判定命中 blocker 后放行。
 		time.Sleep(2 * drainPollInterval)
 		q.Done(blocker)
 
@@ -232,9 +227,7 @@ func TestDelayingQueueImpl_PutWithDelay_ShutdownWithDrain_Concurrent(t *testing.
 	t.Logf("rounds=%d acceptedTotal=%d minDrain=%v (drainPollInterval=%v)", rounds, acceptedTotal, minDrain, drainPollInterval)
 }
 
-// TestTimerQueueImpl_PutAt_ShutdownWithDrain_Concurrent P1-1 timer 侧并发压力：
-// PutAt/PutAfter 与 ShutdownWithDrain 并发，钉住窗口闭合后不变量：
-// 无幽灵投递、堆零残留、无数据竞争。
+// 钉住 P1-1（timer 侧）并发压力：PutAt/PutAfter 与 ShutdownWithDrain 并发，验证无幽灵投递、堆零残留。
 func TestTimerQueueImpl_PutAt_ShutdownWithDrain_Concurrent(t *testing.T) {
 	const (
 		rounds    = 32
@@ -250,7 +243,7 @@ func TestTimerQueueImpl_PutAt_ShutdownWithDrain_Concurrent(t *testing.T) {
 		config.WithDrainTracking()
 		q := NewTimerQueue(config).(*timerQueueImpl)
 
-		// blocker：在途项，drain 首次判定与放行由主 goroutine 掌控。
+		// blocker：在途项，控制 drain 放行时序。
 		assert.NoError(t, q.Put(fmt.Sprintf("round-%d-blocker", round)))
 		blocker, err := q.Get()
 		assert.NoError(t, err)
@@ -305,7 +298,7 @@ func TestTimerQueueImpl_PutAt_ShutdownWithDrain_Concurrent(t *testing.T) {
 			}(i)
 		}
 
-		// 屏障：等待全部生产者首项已接受。
+		// 屏障：等待全部生产者首项被接受。
 		for i := 0; i < producers; i++ {
 			<-firstAccepted
 		}

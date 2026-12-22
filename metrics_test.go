@@ -8,10 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestMetricsRecorder_Counting 直接驱动各回调方法，验证计数语义映射：
-// OnPut→Adds、OnGet→Gets、OnDone→Dones、OnRetry→Retries、
-// OnRetryExhausted→RetryExhausteds、OnPullError→PullErrors、
-// OnScheduleError→ScheduleErrors、Unfinished=Gets-Dones。
+// TestMetricsRecorder_Counting 验证各回调方法计数映射正确。
 func TestMetricsRecorder_Counting(t *testing.T) {
 	rec := NewMetricsRecorder()
 
@@ -23,7 +20,7 @@ func TestMetricsRecorder_Counting(t *testing.T) {
 	rec.OnRetryExhausted("v1", 2, errors.New("fatal"))
 	rec.OnPullError("v1", errors.New("pull failed"))
 	rec.OnScheduleError("v1", errors.New("schedule failed"))
-	// 空实现方法不得影响计数。
+	// 空实现方法不影响计数。
 	rec.OnDelay("v1", 100)
 	rec.OnPriority("v1", 7)
 	rec.OnLimited("v1")
@@ -54,15 +51,14 @@ func TestMetricsRecorder_Counting(t *testing.T) {
 	assert.EqualValues(t, 1, s.Discards)
 	assert.EqualValues(t, 0, s.Unfinished, "Unfinished must equal Gets-Dones")
 
-	// 再来一次 Get 且不再 Done：Unfinished 应增长为 1。
+	// Get 不再 Done，Unfinished 增长。
 	rec.OnGet("v2")
 	s = rec.Snapshot()
 	assert.EqualValues(t, 2, s.Gets)
 	assert.EqualValues(t, 1, s.Unfinished)
 }
 
-// TestMetricsRecorder_HotPath_ZeroAlloc 验证热路径零分配：
-// 各计数方法仅原子累加，Snapshot 仅原子读，均不得产生堆分配。
+// TestMetricsRecorder_HotPath_ZeroAlloc 热路径零分配验证。
 func TestMetricsRecorder_HotPath_ZeroAlloc(t *testing.T) {
 	rec := NewMetricsRecorder()
 
@@ -85,8 +81,7 @@ func TestMetricsRecorder_HotPath_ZeroAlloc(t *testing.T) {
 	assert.Zero(t, testing.AllocsPerRun(1000, func() { rec.Snapshot() }), "Snapshot must be zero-alloc")
 }
 
-// TestMetricsRecorder_QueueIntegration 验证挂到基础队列（幂等模式）后，
-// 一轮 Put/Get/Done 操作的计数正确；被拒绝的重复 Put 不计入 Adds。
+// TestMetricsRecorder_QueueIntegration 挂到幂等基础队列，计数正确。
 func TestMetricsRecorder_QueueIntegration(t *testing.T) {
 	rec := NewMetricsRecorder()
 	q := NewQueue(NewQueueConfig().WithCallback(rec).WithValueIdempotent())
@@ -112,33 +107,32 @@ func TestMetricsRecorder_QueueIntegration(t *testing.T) {
 	assert.EqualValues(t, 0, s.ScheduleErrors)
 }
 
-// TestMetricsRecorder_RetryQueueIntegration 验证挂到重试队列后，
-// 一轮“入队→消费→重试→再消费→耗尽”的计数正确：
-// 延迟到期搬运产生的内层 Put 同样计入 Adds（Adds 语义 = OnPut 事件数）。
+// TestMetricsRecorder_RetryQueueIntegration 挂到重试队列，
+// 入队→消费→重试→再消费→耗尽全流程计数正确。
 func TestMetricsRecorder_RetryQueueIntegration(t *testing.T) {
 	rec := NewMetricsRecorder()
 	config := NewRetryQueueConfig().
 		WithCallback(rec).
-		WithPolicy(NewExponentialRetryPolicy(0, 0, 1)) // baseDelay 钳制为 100ms，走延迟路径
+		WithPolicy(NewExponentialRetryPolicy(0, 0, 1))
 	q := NewRetryQueue(config)
 	defer q.Shutdown()
 
-	assert.NoError(t, q.Put("task")) // Adds=1
+	assert.NoError(t, q.Put("task"))
 
-	value, err := q.Get() // Gets=1
+	value, err := q.Get()
 	assert.NoError(t, err)
 
-	assert.NoError(t, q.Retry(value, errors.New("transient"))) // Retries=1；100ms 后搬运 → Adds=2
+	assert.NoError(t, q.Retry(value, errors.New("transient")))
 
 	var got bool
 	assert.Eventually(t, func() bool {
-		value, err = q.Get() // Gets=2
+		value, err = q.Get()
 		got = err == nil
 		return got
 	}, 2*time.Second, 5*time.Millisecond)
 	assert.True(t, got)
 
-	err = q.Retry(value, errors.New("fatal")) // RetryExhausteds=1
+	err = q.Retry(value, errors.New("fatal"))
 	assert.ErrorIs(t, err, ErrRetryExhausted)
 
 	s := rec.Snapshot()
@@ -152,10 +146,7 @@ func TestMetricsRecorder_RetryQueueIntegration(t *testing.T) {
 	assert.EqualValues(t, 1, s.Unfinished, "second Get never Done")
 }
 
-// TestMetricsRecorder_NonIdempotentQueueIntegration 验证回调契约对称修正后，
-// MetricsRecorder 挂非幂等队列时 Dones 正确计数。
-// 修复前：非幂等模式 OnDone 不触发，Dones 恒 0、Unfinished 恒等于累计 Gets（假数据，RED）；
-// 修复后：Done 调用即计数，Unfinished = Gets - Dones 反映 best-effort 在途（GREEN）。
+// TestMetricsRecorder_NonIdempotentQueueIntegration 非幂等队列 Dones 正确计数。
 func TestMetricsRecorder_NonIdempotentQueueIntegration(t *testing.T) {
 	rec := NewMetricsRecorder()
 	q := NewQueue(NewQueueConfig().WithCallback(rec))
@@ -184,21 +175,21 @@ func TestMetricsRecorder_NonIdempotentQueueIntegration(t *testing.T) {
 	assert.EqualValues(t, 0, s.Unfinished, "all Gets Done'd")
 }
 
-// TestMetricsRecorder_CoalescingQueueIntegration 验证挂到合并队列后，
-// OnCoalesce 计数正确：折叠 Put 不计入 Adds、只计入 Coalesces。
+// TestMetricsRecorder_CoalescingQueueIntegration 挂到合并队列，
+// 折叠 Put 不计入 Adds，只计入 Coalesces。
 func TestMetricsRecorder_CoalescingQueueIntegration(t *testing.T) {
 	rec := NewMetricsRecorder()
 	q := NewCoalescingQueue(
 		NewCoalescingQueueConfig().WithKeyFunc(coalescingTestKeyFunc).WithCallback(rec))
 	defer q.Shutdown()
 
-	assert.NoError(t, q.Put("a:1")) // Adds=1
-	assert.NoError(t, q.Put("a:2")) // 折叠：Coalesces=1，Adds 不变
+	assert.NoError(t, q.Put("a:1"))
+	assert.NoError(t, q.Put("a:2"))
 
-	v, err := q.Get() // Gets=1
+	v, err := q.Get()
 	assert.NoError(t, err)
 	assert.Equal(t, "a:2", v)
-	q.Done(v) // Dones=1
+	q.Done(v)
 
 	s := rec.Snapshot()
 	assert.EqualValues(t, 1, s.Adds, "coalesced Put must not be counted as Adds")
@@ -210,9 +201,8 @@ func TestMetricsRecorder_CoalescingQueueIntegration(t *testing.T) {
 	assert.EqualValues(t, 0, s.Unfinished)
 }
 
-// TestMetricsRecorder_ParkingLotQueueIntegration 验证挂到停车场队列后，
-// OnPark/OnUnpark 计数正确；累计语义以回调事件为准——Park 内部完成
-// Done 等价簿记但触发的是 OnPark（非 OnDone），Dones 不含停放事件。
+// TestMetricsRecorder_ParkingLotQueueIntegration 挂到停车场队列，
+// Park 触发 OnPark 而非 OnDone。
 func TestMetricsRecorder_ParkingLotQueueIntegration(t *testing.T) {
 	rec := NewMetricsRecorder()
 	config := NewParkingLotQueueConfig().WithCallback(rec)
@@ -220,18 +210,18 @@ func TestMetricsRecorder_ParkingLotQueueIntegration(t *testing.T) {
 	q := NewParkingLotQueue(config)
 	defer q.Shutdown()
 
-	assert.NoError(t, q.Put("a")) // Adds=1
+	assert.NoError(t, q.Put("a"))
 
-	v, err := q.Get() // Gets=1
+	v, err := q.Get()
 	assert.NoError(t, err)
 
-	assert.NoError(t, q.Park(v))  // Parks=1（Dones 不变）
-	assert.True(t, q.Unpark("a")) // Unparks=1
+	assert.NoError(t, q.Park(v))
+	assert.True(t, q.Unpark("a"))
 
-	v, err = q.Get() // Gets=2
+	v, err = q.Get()
 	assert.NoError(t, err)
 	assert.Equal(t, "a", v)
-	q.Done(v) // Dones=1
+	q.Done(v)
 
 	s := rec.Snapshot()
 	assert.EqualValues(t, 1, s.Adds)
@@ -242,27 +232,25 @@ func TestMetricsRecorder_ParkingLotQueueIntegration(t *testing.T) {
 	assert.EqualValues(t, 1, s.Unfinished, "first Get's Done-equivalent is Park (no OnDone event)")
 }
 
-// TestMetricsRecorder_BatchingQueueIntegration 验证挂到批处理队列后，
-// OnBatch/OnDiscard 计数正确：Adds 按元素计（回调接线文档化偏差的直接收益
-// ——内层回调恒为 Nop，批投递不再二次计入 Adds）；Batches 计成功成批次数；
-// 立即关停丢弃的 pending 计入 Discards。
+// TestMetricsRecorder_BatchingQueueIntegration 挂到批处理队列，
+// Adds 按元素计，Batches 计成批次数，pending 丢弃计入 Discards。
 func TestMetricsRecorder_BatchingQueueIntegration(t *testing.T) {
 	rec := NewMetricsRecorder()
 	q := NewBatchingQueue(NewBatchingQueueConfig().
 		WithBatchSize(2).
-		WithBatchTimeout(time.Hour). // 排除 time 触发干扰
+		WithBatchTimeout(time.Hour).
 		WithCallback(rec))
 
-	assert.NoError(t, q.Put("a")) // Adds=1
-	assert.NoError(t, q.Put("b")) // Adds=2，size 触发成批 → Batches=1
+	assert.NoError(t, q.Put("a"))
+	assert.NoError(t, q.Put("b"))
 
-	v, err := q.Get() // Gets=1（值域为批）
+	v, err := q.Get()
 	assert.NoError(t, err)
 	assert.Equal(t, []any{"a", "b"}, v)
-	q.Done(v) // Dones=1
+	q.Done(v)
 
-	assert.NoError(t, q.Put("c")) // Adds=3，滞留 pending
-	q.Shutdown()                  // 丢弃 pending → Discards=1
+	assert.NoError(t, q.Put("c"))
+	q.Shutdown()
 
 	s := rec.Snapshot()
 	assert.EqualValues(t, 3, s.Adds, "OnPut fires per element; batch delivery must not double-count")

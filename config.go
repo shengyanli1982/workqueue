@@ -15,11 +15,8 @@ type NewSetFunc = func() Set
 // defaultNewSetFunc 为默认幂等集合构造器，创建初始容量为 64 的集合。
 var defaultNewSetFunc = func() Set { return set.NewWithCapacity(64) }
 
-// defaultRetryKeyFunc 默认重试 key 生成函数，以 "类型:值" 格式生成稳定唯一键。
-// 常见类型（string/int/int64/uint64/bool）走特化快路径，其余回退
-// fmt.Sprintf("%T:%#v") 反射格式化（伴随堆分配，嵌套结构代价更高）。
-// FairQueue 复用本函数且 keyFunc 在队列锁内执行：入队值为非基本类型时
-// 必须自定义 keyFunc，禁止在高并发热路径依赖本回退路径（警示见 FairKeyFunc）。
+// defaultRetryKeyFunc 默认 key 生成函数，以 "类型:值" 格式生成唯一键。
+// 基本类型走零分配快路径，其余回退反射格式化；非基本类型入队应自定义 keyFunc。
 var defaultRetryKeyFunc = func(value any) string {
 	if value == nil {
 		return ""
@@ -61,7 +58,7 @@ type QueueConfig struct {
 	callback      QueueCallback
 	idempotent    bool
 	setCreator    NewSetFunc
-	customSet     bool // 经 WithSetCreator 注入自定义集合：幂等簿记走双 Set 兼容路径
+	customSet     bool // 是否注入了自定义幂等集合
 	drainTracking bool // 非幂等模式下启用 in-flight 计数，供 drain 判定使用
 }
 
@@ -73,23 +70,20 @@ func NewQueueConfig() *QueueConfig {
 	}
 }
 
-// WithCallback 设置基础回调。
+// WithCallback 设置队列回调。
 func (c *QueueConfig) WithCallback(cb QueueCallback) *QueueConfig {
 	c.callback = cb
 	return c
 }
 
-// WithValueIdempotent 开启值幂等模式。
-// 值作为去重集合的 map key 必须可比较；不可比较值（slice/map/func 等）
-// 会在入队时触发 runtime panic（hash of unhashable type）。
+// WithValueIdempotent 开启值幂等模式，入队值必须可比较（slice/map/func 等会 panic）。
 func (c *QueueConfig) WithValueIdempotent() *QueueConfig {
 	c.idempotent = true
 
 	return c
 }
 
-// WithSetCreator 设置幂等集合构造器。注入后幂等簿记使用调用方 Set 实现的
-// 双集合路径（含其迭代顺序等全部语义）；不注入时默认走内部单 map 快速路径。
+// WithSetCreator 设置自定义幂等集合构造器，替换默认实现。
 func (c *QueueConfig) WithSetCreator(fn NewSetFunc) *QueueConfig {
 	c.setCreator = fn
 	c.customSet = true
@@ -97,8 +91,7 @@ func (c *QueueConfig) WithSetCreator(fn NewSetFunc) *QueueConfig {
 	return c
 }
 
-// WithDrainTracking 为非幂等模式启用 in-flight 计数，使 ShutdownWithDrain
-// 能感知处理中在途项。幂等模式自带 processing 集合追踪，无需启用。
+// WithDrainTracking 为非幂等模式启用 in-flight 计数，使 drain 能感知在途项。
 func (c *QueueConfig) WithDrainTracking() *QueueConfig {
 	c.drainTracking = true
 
@@ -137,7 +130,7 @@ func NewDelayingQueueConfig() *DelayingQueueConfig {
 	}
 }
 
-// WithCallback 设置延迟队列回调。
+// WithCallback 设置回调，同步覆写内嵌基础回调。
 func (c *DelayingQueueConfig) WithCallback(cb DelayingQueueCallback) *DelayingQueueConfig {
 	c.callback = cb
 	c.QueueConfig.callback = cb
@@ -176,7 +169,7 @@ func NewPriorityQueueConfig() *PriorityQueueConfig {
 	}
 }
 
-// WithCallback 设置优先级队列回调。
+// WithCallback 设置回调，同步覆写内嵌基础回调。
 func (c *PriorityQueueConfig) WithCallback(cb PriorityQueueCallback) *PriorityQueueConfig {
 	c.callback = cb
 	c.QueueConfig.callback = cb
@@ -230,7 +223,7 @@ func (c *LeasedQueueConfig) WithScanInterval(interval time.Duration) *LeasedQueu
 	return c
 }
 
-// WithCallback 设置租约队列回调，同时启用内嵌配置的基础回调。
+// WithCallback 设置回调，同步覆写内嵌基础回调。
 func (c *LeasedQueueConfig) WithCallback(cb LeasedQueueCallback) *LeasedQueueConfig {
 	c.callback = cb
 	c.QueueConfig.callback = cb
@@ -340,7 +333,7 @@ func NewTimerQueueConfig() *TimerQueueConfig {
 	}
 }
 
-// WithCallback 设置定时队列回调。
+// WithCallback 设置回调，同步覆写内嵌基础回调。
 func (c *TimerQueueConfig) WithCallback(cb TimerQueueCallback) *TimerQueueConfig {
 	c.callback = cb
 	c.QueueConfig.callback = cb
@@ -385,7 +378,7 @@ func NewRetryQueueConfig() *RetryQueueConfig {
 	}
 }
 
-// WithCallback 设置重试队列回调，同步覆写嵌套三层回调为同一实例。
+// WithCallback 设置回调，同步覆写各层嵌套回调。
 func (c *RetryQueueConfig) WithCallback(cb RetryQueueCallback) *RetryQueueConfig {
 	c.callback = cb
 	c.DelayingQueueConfig.callback = cb
@@ -405,9 +398,7 @@ func (c *RetryQueueConfig) WithKeyFunc(fn RetryKeyFunc) *RetryQueueConfig {
 	return c
 }
 
-// WithDeadLetterQueue 接通重试耗尽到死信的自动桥：policy 拒绝重试时，
-// OnRetryExhausted 之后自动 PutDead，Retry 仍返回 ErrRetryExhausted。
-// PutDead 失败时静默跳过，未配置时耗尽行为不变。
+// WithDeadLetterQueue 设置死信队列，重试耗尽时自动转入死信。
 func (c *RetryQueueConfig) WithDeadLetterQueue(dlq DeadLetterQueue, sourceName string) *RetryQueueConfig {
 	c.deadLetterQueue = dlq
 	c.deadLetterSource = sourceName
@@ -415,7 +406,6 @@ func (c *RetryQueueConfig) WithDeadLetterQueue(dlq DeadLetterQueue, sourceName s
 }
 
 // isRetryQueueConfigEffective 补全重试队列配置默认值。
-// 回调合并规则：顶层覆盖，三层回调恒指向同一 RetryQueueCallback。
 func isRetryQueueConfigEffective(c *RetryQueueConfig) *RetryQueueConfig {
 	if c != nil {
 		c.DelayingQueueConfig = *isDelayingQueueConfigEffective(&c.DelayingQueueConfig)
@@ -453,7 +443,7 @@ func NewDeadLetterQueueConfig() *DeadLetterQueueConfig {
 	}
 }
 
-// WithCallback 设置死信队列回调。
+// WithCallback 设置回调，同步覆写内嵌基础回调。
 func (c *DeadLetterQueueConfig) WithCallback(cb DeadLetterQueueCallback) *DeadLetterQueueConfig {
 	c.callback = cb
 	c.QueueConfig.callback = cb
@@ -493,7 +483,7 @@ func NewRateLimitingQueueConfig() *RateLimitingQueueConfig {
 	}
 }
 
-// WithCallback 设置限流队列回调，同步覆写嵌套三层回调为同一实例。
+// WithCallback 设置回调，同步覆写各层嵌套回调。
 func (c *RateLimitingQueueConfig) WithCallback(cb RateLimitingQueueCallback) *RateLimitingQueueConfig {
 	c.callback = cb
 	c.DelayingQueueConfig.callback = cb
@@ -510,7 +500,6 @@ func (c *RateLimitingQueueConfig) WithLimiter(limiter Limiter) *RateLimitingQueu
 }
 
 // isRateLimitingQueueConfigEffective 补全限流队列配置默认值。
-// 回调合并规则：逐层补位，各层独立判空补 Nop，嵌套层回调原样保留。
 func isRateLimitingQueueConfigEffective(c *RateLimitingQueueConfig) *RateLimitingQueueConfig {
 	if c != nil {
 		c.DelayingQueueConfig.QueueConfig = *isQueueConfigEffective(&c.DelayingQueueConfig.QueueConfig)
@@ -542,11 +531,6 @@ type FairQueueConfig struct {
 }
 
 // NewFairQueueConfig 返回带默认值的公平队列配置。
-// 默认 keyFunc 为 defaultRetryKeyFunc：常见基本类型（int/int8-int64、
-// uint/uint8-uint64、uintptr、float32/64、bool、string）经 fairValueLane
-// 直哈快路径定位 lane（零分配零格式化），仅直哈未覆盖类型（struct/指针/
-// slice 等）在队列锁内走 fmt.Sprintf("%T:%#v") 反射格式化；
-// 入队值为直哈未覆盖类型时必须经 WithKeyFunc 自定义（警示见 FairKeyFunc）。
 func NewFairQueueConfig() *FairQueueConfig {
 	return &FairQueueConfig{
 		QueueConfig: *NewQueueConfig(),
@@ -555,33 +539,25 @@ func NewFairQueueConfig() *FairQueueConfig {
 	}
 }
 
-// WithKeyFunc 设置公平队列 key 生成函数。
-// keyFunc 在队列锁内执行，契约见 FairKeyFunc；入队值为非基本类型时必须
-// 自定义（默认实现对其走反射格式化，禁止高并发热路径使用）。
+// WithKeyFunc 设置公平队列 key 生成函数，非基本类型入队必须自定义。
 func (c *FairQueueConfig) WithKeyFunc(fn FairKeyFunc) *FairQueueConfig {
 	c.keyFunc = fn
 	return c
 }
 
-// WithLanes 设置 lane 数量；非 2 的幂在配置校验时向上取整到最近 2 的幂。
+// WithLanes 设置 lane 数量，非 2 的幂会自动向上取整。
 func (c *FairQueueConfig) WithLanes(lanes int) *FairQueueConfig {
 	c.lanes = lanes
 	return c
 }
 
-// defaultFairLanes 公平队列默认 lane 数量。
+// defaultFairLanes 默认 lane 数量。
 const defaultFairLanes = 64
 
-// maxFairLanes 正 int 可表示的最大 lane 数（最大 2 的幂：64 位平台 2^62、
-// 32 位平台 2^30）。非 2 的幂的 lanes 超出该上限时向上取整结果无法用正 int
-// 表示，钳制到该值（消除修复前逐位左移越过位宽溢出为 0 导致的死循环）。
+// maxFairLanes lane 数量上限，超出时钳制到此值。
 const maxFairLanes = 1 << (strconv.IntSize - 2)
 
-// isFairQueueConfigEffective 补全公平队列配置默认值。
-// lanes 非 2 的幂时向上取整到最近 2 的幂：lane 定位采用哈希掩码
-// （hash & (lanes-1)），仅当 lanes 为 2 的幂时掩码结果均匀且免取模。
-// 取整经 bits.Len64 O(1) 计算位宽（1<<Len64(lanes) 即向上取整结果），
-// 超过 maxFairLanes 的极端输入钳制到该上限，任何输入均不死循环、不溢出。
+// isFairQueueConfigEffective 补全公平队列配置默认值，lanes 非 2 的幂时自动向上取整。
 func isFairQueueConfigEffective(c *FairQueueConfig) *FairQueueConfig {
 	if c != nil {
 		c.QueueConfig = *isQueueConfigEffective(&c.QueueConfig)
@@ -623,7 +599,7 @@ func NewCoalescingQueueConfig() *CoalescingQueueConfig {
 	}
 }
 
-// WithCallback 设置合并队列回调，同步覆写嵌套层回调为同一实例。
+// WithCallback 设置回调，同步覆写内嵌基础回调。
 func (c *CoalescingQueueConfig) WithCallback(cb CoalescingQueueCallback) *CoalescingQueueConfig {
 	c.callback = cb
 	c.QueueConfig.callback = cb
@@ -631,19 +607,13 @@ func (c *CoalescingQueueConfig) WithCallback(cb CoalescingQueueCallback) *Coales
 	return c
 }
 
-// WithKeyFunc 设置合并 key 生成函数（复用 RetryKeyFunc 类型）。
-// keyFunc 是用户代码，Put 路径在锁外调用。
+// WithKeyFunc 设置合并 key 生成函数。
 func (c *CoalescingQueueConfig) WithKeyFunc(fn RetryKeyFunc) *CoalescingQueueConfig {
 	c.keyFunc = fn
 	return c
 }
 
 // isCoalescingQueueConfigEffective 补全合并队列配置默认值。
-// 回调合并规则：顶层覆盖，嵌套层回调恒指向同一 CoalescingQueueCallback。
-// nil 配置同样走归一化路径（而非直接返回构造默认值）：保证
-// NewCoalescingQueueConfig 内嵌的基础 Nop 回调也被顶层实例覆盖，
-// Put 折叠路径锁外触发的 callback.(CoalescingQueueCallback) 断言恒成功
-// （统一归一化写法镜像 isParkingLotQueueConfigEffective）。
 func isCoalescingQueueConfigEffective(c *CoalescingQueueConfig) *CoalescingQueueConfig {
 	if c == nil {
 		c = NewCoalescingQueueConfig()
@@ -676,7 +646,7 @@ func NewParkingLotQueueConfig() *ParkingLotQueueConfig {
 	}
 }
 
-// WithCallback 设置停车场队列回调，同步覆写嵌套层回调为同一实例。
+// WithCallback 设置回调，同步覆写内嵌基础回调。
 func (c *ParkingLotQueueConfig) WithCallback(cb ParkingLotQueueCallback) *ParkingLotQueueConfig {
 	c.callback = cb
 	c.QueueConfig.callback = cb
@@ -685,10 +655,6 @@ func (c *ParkingLotQueueConfig) WithCallback(cb ParkingLotQueueCallback) *Parkin
 }
 
 // isParkingLotQueueConfigEffective 补全停车场队列配置默认值。
-// 回调合并规则：顶层覆盖，嵌套层回调恒指向同一 ParkingLotQueueCallback。
-// nil 配置同样走归一化路径（而非直接返回构造默认值）：保证
-// NewParkingLotQueueConfig 内嵌的基础 Nop 回调也被顶层实例覆盖，
-// Park/Unpark 锁外触发的 callback.(ParkingLotQueueCallback) 断言恒成功。
 func isParkingLotQueueConfigEffective(c *ParkingLotQueueConfig) *ParkingLotQueueConfig {
 	if c == nil {
 		c = NewParkingLotQueueConfig()
@@ -708,8 +674,8 @@ func isParkingLotQueueConfigEffective(c *ParkingLotQueueConfig) *ParkingLotQueue
 type BatchingQueueConfig struct {
 	QueueConfig
 	callback     BatchingQueueCallback
-	batchSize    int           // size 触发阈值：pending 攒满即同步成批
-	batchTimeout time.Duration // 批窗口时长：首元素进入空缓冲开窗计时
+	batchSize    int           // 批大小阈值
+	batchTimeout time.Duration // 批窗口时长
 }
 
 // NewBatchingQueueConfig 返回带默认值的批处理队列配置。
@@ -722,37 +688,25 @@ func NewBatchingQueueConfig() *BatchingQueueConfig {
 	}
 }
 
-// WithBatchSize 设置 size 触发阈值；<=0 在配置校验时回退默认值 100。
+// WithBatchSize 设置批大小阈值。
 func (c *BatchingQueueConfig) WithBatchSize(size int) *BatchingQueueConfig {
 	c.batchSize = size
 	return c
 }
 
-// WithBatchTimeout 设置批窗口时长（首元素进入空缓冲开窗计时）；
-// <=0 在配置校验时回退默认值 1s。
+// WithBatchTimeout 设置批窗口时长。
 func (c *BatchingQueueConfig) WithBatchTimeout(timeout time.Duration) *BatchingQueueConfig {
 	c.batchTimeout = timeout
 	return c
 }
 
-// WithCallback 设置批处理队列回调。
-//
-// 四层继承原则的文档化偏差（对比其余队列 WithCallback 的嵌套同步惯例）：
-// 只设外层 callback，不同步 QueueConfig.callback（内层保持基础 Nop）。理由：
-// 内层值域是批（[]any）、外层值域是元素，共用同一实例会使 OnPut 同时收到
-// 元素与批的双重语义（计数虚高、事件流混乱）；内层保持 Nop 也确保
-// pendingLock 持锁成批路径（锁序 pendingLock→内层锁单向）内无用户回调，
-// 不被回调重入破坏。消费侧事件（OnGet/OnDone）由外层覆写
-// Get/GetWithContext/Done 补发，事件覆盖不缺位。
+// WithCallback 设置批处理队列回调（仅设外层，不同步内嵌基础回调）。
 func (c *BatchingQueueConfig) WithCallback(cb BatchingQueueCallback) *BatchingQueueConfig {
 	c.callback = cb
 	return c
 }
 
 // isBatchingQueueConfigEffective 补全批处理队列配置默认值。
-// batchSize/batchTimeout <=0 回退默认（100 / 1s）；nil 配置同样走统一
-// 归一化路径（镜像 isParkingLotQueueConfigEffective）。嵌套 QueueConfig.callback
-// 仅判空补位、不被外层实例覆盖——回调接线的文档化偏差见 WithCallback 注释。
 func isBatchingQueueConfigEffective(c *BatchingQueueConfig) *BatchingQueueConfig {
 	if c == nil {
 		c = NewBatchingQueueConfig()

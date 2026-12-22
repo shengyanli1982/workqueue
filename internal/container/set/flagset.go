@@ -1,32 +1,14 @@
 package set
 
-// FlagSet 标志位定义：幂等队列双集合簿记（state/processing）合并到单 map，
-// 每个 key 对应一个 uint8 标志位组合。
+// FlagSet 将幂等队列的双集合簿记（state/processing）合并到单 map，
+// 每个 key 对应一个 uint8 标志位组合，减少 map 探测次数。
 //
-// map 操作计数论证（Put+Get+Done 稳态周期）：
-//   - 旧双 Set：Put = processing.Contains(1 读) + state.TryAdd(1 读 1 写)，
-//     popLocked = state.TryRemove(1 读 1 删) + processing.TryAdd(1 读 1 写)，
-//     Done = processing.TryRemove(1 读 1 删) + state.Contains(1 读)，
-//     合计 6 次探测横跨两张 map（两次哈希 + 两处缓存行）；
-//   - 单 map flags：PutMark / PopTransfer / DoneClear 各 1 次读改写，
-//     合计 3 次探测、同一 key 只哈希一次，探测数 6→3。
+// 不变式由调用方临界区维护：
+//   - FlagPending 仅在 FlagProcessing 置位时可被置位；
+//   - flags==0 的条目必须删除（防 map 膨胀）；
+//   - processingCount 恒等于 FlagProcessing 置位条目数。
 //
-// 与旧双集合的等价映射：
-//   - state 成员性 ⟺ FlagInQueue|FlagPending 置位（在队或挂起）；
-//   - processing 成员性 ⟺ FlagProcessing 置位。
-//
-// 不变式（由调用方临界区维护）：
-//   - FlagPending 仅在 FlagProcessing 置位时可被置位（挂起仅产生于处理中的 Put）；
-//   - flags==0 的条目必须删除 key（防 map 膨胀）；
-//   - processingCount 恒等于 FlagProcessing 置位条目数；
-//   - 列表内元素 ⟹ flags 恰为 FlagInQueue：该不变式排除了不可达防御态
-//     （Processing|Pending 元素出现在列表中）——对该态 PopTransfer 保留
-//     Pending 位，与旧双 Set 的 state.TryRemove 清除行为存在良性差异，
-//     在本不变式下不可观测。
-//
-// 类型特化与退化规则与 Set 一致：首次写入探测元素类型，string/int/int64/uint64
-// 走专用标量 map，其他类型落入通用 map[any]uint8；写入异型元素整体不可逆退化，
-// 异型读/删除是空操作，不触发退化。存储惰性创建，首写时按类型建表。
+// 类型特化与退化规则同 Set。
 type FlagSet struct {
 	kind    setKind
 	initCap int
@@ -76,9 +58,7 @@ func NewFlagSetWithCapacity(capacity int) *FlagSet {
 	return &FlagSet{initCap: capacity}
 }
 
-// PutMark 执行幂等 Put 的判定与标记（单 map 读改写）：
-// 处理中置挂起位返回 PutMarkPending；已在队返回 PutMarkDuplicate；
-// 否则置在队位返回 PutMarkAdded。
+// PutMark 幂等 Put 判定：处理中置挂起位，已在队返回重复，否则置在队位。
 func (s *FlagSet) PutMark(item any) int {
 	switch s.kind {
 	case kindNone:
@@ -113,9 +93,7 @@ func (s *FlagSet) PutMark(item any) int {
 	}
 }
 
-// PopTransfer 将弹出元素的簿记从在队搬运至处理中（单 map 读改写）：
-// 清在队位、置处理位并维护 processingCount。等价旧
-// state.TryRemove + processing.TryAdd 组合。
+// PopTransfer 将元素状态从在队转移至处理中。
 func (s *FlagSet) PopTransfer(item any) {
 	switch s.kind {
 	case kindNone:
@@ -149,10 +127,7 @@ func (s *FlagSet) PopTransfer(item any) {
 	}
 }
 
-// DoneClear 执行 Done 的簿记清理（单 map 读改写）：
-// 非处理中返回 DoneNotProcessing（无变更）；有挂起标记则转为在队位并返回
-// DoneRequeue；否则删除条目返回 DoneComplete。等价旧
-// processing.TryRemove + state.Contains 组合（含重入队时 state 保留语义）。
+// DoneClear 完成处理后的簿记清理：非处理中无变更，有挂起则重入队，否则删除条目。
 func (s *FlagSet) DoneClear(item any) int {
 	var result int
 
@@ -210,10 +185,7 @@ func (s *FlagSet) StateAdd(item any) {
 	s.PutMark(item)
 }
 
-// StateTryAdd 等价旧 state.TryAdd：元素已在队返回 false；处理中置挂起位、
-// 空闲置在队位并返回 true。处理中场景恒返回 true（旧实现首次 true 后续
-// false），差异仅对返回值敏感的调用点可见——现有调用点在处理中分支均忽略
-// 返回值，判重调用点均在非处理中分支，语义等价。
+// StateTryAdd 等价旧 state.TryAdd：已在队返回 false，否则标记在队或挂起。
 func (s *FlagSet) StateTryAdd(item any) bool {
 	return s.PutMark(item) != PutMarkDuplicate
 }
@@ -289,8 +261,7 @@ func (s *FlagSet) Cleanup() {
 	s.mAny = nil
 }
 
-// flagPutMark PutMark 的泛型 map 实现：单次读改写完成三态判定。
-// key 不存在时读到零值 flags，天然覆盖“新元素”分支，无需存在性探测。
+// flagPutMark PutMark 泛型实现，单次读改写完成三态判定。
 func flagPutMark[K comparable](m map[K]uint8, k K) int {
 	f := m[k]
 	if f&FlagProcessing != 0 {
@@ -306,15 +277,14 @@ func flagPutMark[K comparable](m map[K]uint8, k K) int {
 	return PutMarkAdded
 }
 
-// flagPopTransfer PopTransfer 的泛型 map 实现，返回是否新置处理位
-// （正常流程弹出时必未处理，判断仅作防御性计数保护）。
+// flagPopTransfer PopTransfer 泛型实现，返回是否新置处理位。
 func flagPopTransfer[K comparable](m map[K]uint8, k K) bool {
 	f := m[k]
 	m[k] = (f &^ FlagInQueue) | FlagProcessing
 	return f&FlagProcessing == 0
 }
 
-// flagDoneClear DoneClear 的泛型 map 实现。
+// flagDoneClear DoneClear 泛型实现。
 func flagDoneClear[K comparable](m map[K]uint8, k K) int {
 	f := m[k]
 	if f&FlagProcessing == 0 {
@@ -333,7 +303,7 @@ func flagHasBits[K comparable](m map[K]uint8, k K, mask uint8) bool {
 	return m[k]&mask != 0
 }
 
-// flagSetBits 置位泛型实现，返回是否新置位（mask 位原已全置则无变更）。
+// flagSetBits 置位泛型实现，返回是否新置位。
 func flagSetBits[K comparable](m map[K]uint8, k K, mask uint8) bool {
 	f := m[k]
 	if f&mask == mask {
@@ -358,7 +328,7 @@ func flagClearBits[K comparable](m map[K]uint8, k K, mask uint8) bool {
 	return true
 }
 
-// flagCollect 按掩码收集元素快照的泛型实现。
+// flagCollect 按掩码收集元素快照。
 func flagCollect[K comparable](m map[K]uint8, mask uint8) []any {
 	list := make([]any, 0, len(m))
 	for k, f := range m {
@@ -369,7 +339,7 @@ func flagCollect[K comparable](m map[K]uint8, mask uint8) []any {
 	return list
 }
 
-// flagCount 按掩码统计元素数量的泛型实现。
+// flagCount 按掩码统计元素数量。
 func flagCount[K comparable](m map[K]uint8, mask uint8) int {
 	n := 0
 	for _, f := range m {
@@ -380,7 +350,7 @@ func flagCount[K comparable](m map[K]uint8, mask uint8) int {
 	return n
 }
 
-// hasBits 位判定的 kind 分派。异型元素返回 false（不触发退化）。
+// hasBits 位判定分派。异型元素返回 false。
 func (s *FlagSet) hasBits(item any, mask uint8) bool {
 	switch s.kind {
 	case kindNone:
@@ -402,7 +372,7 @@ func (s *FlagSet) hasBits(item any, mask uint8) bool {
 	}
 }
 
-// setBits 置位的 kind 分派。空集首写建表；异型写入不可逆退化。
+// setBits 置位分派。空集首写建表，异型写入触发退化。
 func (s *FlagSet) setBits(item any, mask uint8) bool {
 	switch s.kind {
 	case kindNone:
@@ -437,7 +407,7 @@ func (s *FlagSet) setBits(item any, mask uint8) bool {
 	}
 }
 
-// clearBits 清位的 kind 分派。异型元素是空操作（不触发退化）。
+// clearBits 清位分派。异型元素是空操作。
 func (s *FlagSet) clearBits(item any, mask uint8) bool {
 	switch s.kind {
 	case kindNone:
@@ -496,7 +466,7 @@ func (s *FlagSet) popTransferFlag(newlyProcessing bool) {
 	}
 }
 
-// insertFirst 处理空集合首次写入：探测类型并创建对应 map，写入初始 flags。
+// insertFirst 处理首次写入：按元素类型创建专用 map 并写入初始 flags。
 //
 //go:noinline
 func (s *FlagSet) insertFirst(item any, flags uint8) {
@@ -524,8 +494,7 @@ func (s *FlagSet) insertFirst(item any, flags uint8) {
 	}
 }
 
-// demoteToAny 将特化集合整体迁移到 map[any]uint8（不可逆），释放专用 map。
-// 迁移仅搬运 flags 不改位，processingCount 不变。
+// demoteToAny 将特化集合不可逆退化为通用 map[any]uint8，flags 原样搬运。
 //
 //go:noinline
 func (s *FlagSet) demoteToAny() {

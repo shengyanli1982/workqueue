@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// blockingGetOf 断言队列实现了可选接口 BlockingGetQueue。
+// 断言队列实现 BlockingGetQueue 接口。
 func blockingGetOf(t *testing.T, q any) BlockingGetQueue {
 	t.Helper()
 
@@ -22,7 +22,7 @@ func blockingGetOf(t *testing.T, q any) BlockingGetQueue {
 	return bq
 }
 
-// awaitBlocking 在独立 goroutine 中执行 GetWithContext，2s 兜底超时。
+// 在独立 goroutine 中执行 GetWithContext，2s 兜底超时。
 func awaitBlocking(t *testing.T, q BlockingGetQueue, ctx context.Context) (any, error) {
 	t.Helper()
 
@@ -46,7 +46,7 @@ func awaitBlocking(t *testing.T, q BlockingGetQueue, ctx context.Context) (any, 
 	}
 }
 
-// TestQueue_GetWithContext_BlocksUntilPut 空队列 GetWithContext 阻塞，Put 后唤醒。
+// 空队列 GetWithContext 阻塞，Put 后唤醒。
 func TestQueue_GetWithContext_BlocksUntilPut(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	defer q.Shutdown()
@@ -91,7 +91,7 @@ func TestQueue_GetWithContext_BlocksUntilPut(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_PrePutReturnsImmediately 验证已有在队项时立即返回。
+// 已有在队项时 GetWithContext 立即返回。
 func TestQueue_GetWithContext_PrePutReturnsImmediately(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	defer q.Shutdown()
@@ -112,7 +112,7 @@ func TestQueue_GetWithContext_PrePutReturnsImmediately(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_ContextCanceled ctx 取消返回 ctx.Err()，队列仍可用。
+// ctx 取消返回 ctx.Err()，队列仍可用。
 func TestQueue_GetWithContext_ContextCanceled(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	defer q.Shutdown()
@@ -152,7 +152,7 @@ func TestQueue_GetWithContext_ContextCanceled(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_ContextTimeout 验证 ctx 超时返回 DeadlineExceeded。
+// ctx 超时返回 DeadlineExceeded。
 func TestQueue_GetWithContext_ContextTimeout(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	defer q.Shutdown()
@@ -166,7 +166,7 @@ func TestQueue_GetWithContext_ContextTimeout(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_NeverReturnsEmpty 阻塞路径永不返回 ErrQueueIsEmpty。
+// 阻塞路径永不返回 ErrQueueIsEmpty。
 func TestQueue_GetWithContext_NeverReturnsEmpty(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	defer q.Shutdown()
@@ -183,7 +183,7 @@ func TestQueue_GetWithContext_NeverReturnsEmpty(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_ShutdownWakesWaiter Shutdown 立即唤醒等待者。
+// Shutdown 立即唤醒阻塞的等待者。
 func TestQueue_GetWithContext_ShutdownWakesWaiter(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	bq := blockingGetOf(t, q)
@@ -210,7 +210,7 @@ func TestQueue_GetWithContext_ShutdownWakesWaiter(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_MultipleWaitersAllReleased 关闭时全部等待者被释放，单值只唤醒一个。
+// 关闭时全部等待者被释放；单值只唤醒一个消费者。
 func TestQueue_GetWithContext_MultipleWaitersAllReleased(t *testing.T) {
 	t.Run("AllReleasedOnShutdown", func(t *testing.T) {
 		q := NewQueue(NewQueueConfig())
@@ -282,7 +282,7 @@ func TestQueue_GetWithContext_MultipleWaitersAllReleased(t *testing.T) {
 	})
 }
 
-// TestQueue_GetWithContext_DrainConsumesInQueueItems drain 期间正常消费在队项。
+// drain 期间可正常消费在队项。
 func TestQueue_GetWithContext_DrainConsumesInQueueItems(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	bq := blockingGetOf(t, q)
@@ -322,7 +322,7 @@ func TestQueue_GetWithContext_DrainConsumesInQueueItems(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_Idempotent_TransferAndRequeue 幂等模式搬运语义与 Get 一致，Done 重入队唤醒等待者。
+// 幂等模式下 GetWithContext 搬运语义与 Get 一致，Done 重入队唤醒等待者。
 func TestQueue_GetWithContext_Idempotent_TransferAndRequeue(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 	defer q.Shutdown()
@@ -378,7 +378,7 @@ func TestQueue_GetWithContext_Idempotent_TransferAndRequeue(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_WakeupLatency 采样唤醒延迟分布，p99<5ms。
+// 采样唤醒延迟分布，验证 p99 < 5ms。
 func TestQueue_GetWithContext_WakeupLatency(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	defer q.Shutdown()
@@ -425,7 +425,7 @@ func TestQueue_GetWithContext_WakeupLatency(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_Stress_MultiProducerMultiConsumer 多生产者/消费者并发压力测试，校验零丢失。
+// 多生产者/消费者并发压力测试，校验零丢失。
 func TestQueue_GetWithContext_Stress_MultiProducerMultiConsumer(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -508,7 +508,7 @@ func TestQueue_GetWithContext_Stress_MultiProducerMultiConsumer(t *testing.T) {
 	}
 }
 
-// TestQueue_GetWithContext_Stress_PutInterleaveWaitRegistration 短 ctx 消费者与即时生产者并发对打，校验无丢失。
+// 短 ctx 消费者与即时生产者并发交错，校验无丢失。
 func TestQueue_GetWithContext_Stress_PutInterleaveWaitRegistration(t *testing.T) {
 	q := NewQueue(NewQueueConfig())
 	defer q.Shutdown()

@@ -44,8 +44,7 @@ func TestExponentialRetryPolicyImpl_DelayCap(t *testing.T) {
 	assert.Equal(t, 750*time.Millisecond, delay)
 }
 
-// TestExponentialRetryPolicyWithJitter_ZeroRatioMatchesPlain 验证零抖动：
-// ratio 非正时与现有构造函数逐点一致（delay 与 retry 判定，含 maxRetries 终止语义）。
+// TestExponentialRetryPolicyWithJitter_ZeroRatioMatchesPlain 零抖动时与无 jitter 版本结果一致。
 func TestExponentialRetryPolicyWithJitter_ZeroRatioMatchesPlain(t *testing.T) {
 	for _, ratio := range []float64{0, -0.5} {
 		plain := NewExponentialRetryPolicy(100*time.Millisecond, time.Second, 3)
@@ -59,8 +58,7 @@ func TestExponentialRetryPolicyWithJitter_ZeroRatioMatchesPlain(t *testing.T) {
 	}
 }
 
-// TestExponentialRetryPolicyWithJitter_Range 验证 jitter 区间：
-// delay 落在 [d×(1-ratio), d]（d 为封顶后的确定指数值），且多次采样观测到扰动。
+// TestExponentialRetryPolicyWithJitter_Range 验证 jitter 区间与扰动可观测性。
 func TestExponentialRetryPolicyWithJitter_Range(t *testing.T) {
 	const ratio = 0.5
 	base := 10 * time.Millisecond
@@ -81,13 +79,11 @@ func TestExponentialRetryPolicyWithJitter_Range(t *testing.T) {
 	assert.Less(t, minSeen, base, "jitter must be observable within %d samples", samples)
 }
 
-// TestExponentialRetryPolicyWithJitter_CapAndExhaustion 验证封顶先行与终止语义：
-// 确定值封顶为 maxDelay 后 jitter 仍不超过封顶值；超过 maxRetries 返回 (0, false)
-// 且不施加 jitter；attempt 非正归一为 1，与现有实现一致。
+// TestExponentialRetryPolicyWithJitter_CapAndExhaustion 验证封顶、终止语义与 attempt 归一。
 func TestExponentialRetryPolicyWithJitter_CapAndExhaustion(t *testing.T) {
 	base, maxDelay, ratio := 100*time.Millisecond, 200*time.Millisecond, 0.8
 
-	// maxRetries 不限：attempt>=2 时确定值封顶为 200ms，jitter 后落在 [40ms, 200ms]。
+	// 不限 maxRetries，封顶 200ms，jitter 后落在 [40ms, 200ms]。
 	unlimited := NewExponentialRetryPolicyWithJitter(base, maxDelay, -1, ratio)
 	cappedLower := time.Duration(float64(maxDelay) * (1 - ratio))
 	for attempt := 2; attempt <= 6; attempt++ {
@@ -97,7 +93,7 @@ func TestExponentialRetryPolicyWithJitter_CapAndExhaustion(t *testing.T) {
 		assert.LessOrEqual(t, d, maxDelay, "attempt=%d", attempt)
 	}
 
-	// attempt=1 与 attempt 非正归一：确定值为 base，jitter 后落在 [20ms, 100ms]。
+	// attempt=1 及非正值归一，jitter 后落在 [20ms, 100ms]。
 	baseLower := time.Duration(float64(base) * (1 - ratio))
 	for _, attempt := range []int{1, 0, -3} {
 		d, retry := unlimited.NextDelay("task", attempt, nil)
@@ -106,15 +102,14 @@ func TestExponentialRetryPolicyWithJitter_CapAndExhaustion(t *testing.T) {
 		assert.LessOrEqual(t, d, base, "attempt=%d", attempt)
 	}
 
-	// 超过 maxRetries：终止语义与现有实现一致，delay 为 0 且不施加 jitter。
+	// 超过 maxRetries 时 delay 为 0，不施加 jitter。
 	limited := NewExponentialRetryPolicyWithJitter(base, maxDelay, 2, ratio)
 	d, retry := limited.NextDelay("task", 3, nil)
 	assert.False(t, retry)
 	assert.Equal(t, time.Duration(0), d)
 }
 
-// TestExponentialRetryPolicyWithJitter_Concurrent 验证并发安全（配合 -race）：
-// 并发 NextDelay 的返回值恒落在 [base×(1-ratio), maxDelay] 且始终允许重试。
+// TestExponentialRetryPolicyWithJitter_Concurrent 并发安全测试（-race）。
 func TestExponentialRetryPolicyWithJitter_Concurrent(t *testing.T) {
 	base, maxDelay, ratio := time.Millisecond, 10*time.Millisecond, 0.5
 	policy := NewExponentialRetryPolicyWithJitter(base, maxDelay, -1, ratio)

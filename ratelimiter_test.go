@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestItemExponentialFailureRateLimiter_BackoffSequence per-item 指数退避序列与封顶。
+// TestItemExponentialFailureRateLimiter_BackoffSequence 指数退避序列与封顶。
 func TestItemExponentialFailureRateLimiter_BackoffSequence(t *testing.T) {
 	limiter := NewItemExponentialFailureRateLimiter(time.Millisecond, 100*time.Millisecond)
 
@@ -33,7 +33,7 @@ func TestItemExponentialFailureRateLimiter_BackoffSequence(t *testing.T) {
 	assert.Equal(t, 2*time.Millisecond, limiter.When("item-b"))
 }
 
-// TestItemExponentialFailureRateLimiter_Forget Forget 清理退避状态，防内存泄漏。
+// TestItemExponentialFailureRateLimiter_Forget Forget 清理退避状态。
 func TestItemExponentialFailureRateLimiter_Forget(t *testing.T) {
 	limiter := NewItemExponentialFailureRateLimiter(time.Millisecond, time.Second)
 
@@ -49,11 +49,11 @@ func TestItemExponentialFailureRateLimiter_Forget(t *testing.T) {
 		t.Fatal("item exponential limiter must support LimiterForgetter")
 	}
 
-	// 泄漏防护：Forget 后条目即被删除，map 长度回落。
+	// Forget 后条目删除。
 	forgetter.Forget("k1")
 	assert.Len(t, failures, 1)
 
-	// k1 归零；k2 不受影响。
+	// k1 归零，k2 不受影响。
 	assert.Equal(t, time.Millisecond, limiter.When("k1"))
 	assert.Equal(t, 2*time.Millisecond, limiter.When("k2"))
 
@@ -65,11 +65,9 @@ func TestItemExponentialFailureRateLimiter_Forget(t *testing.T) {
 	forgetter.Forget("never-seen")
 }
 
-// TestMaxOfRateLimiter_When MaxOf 取各限流器最大值。
+// TestMaxOfRateLimiter_When MaxOf 取最大值。
 func TestMaxOfRateLimiter_When(t *testing.T) {
-	// a: 1,2,4,8,16,32,64,100,100…（封顶 100ms）
 	a := NewItemExponentialFailureRateLimiter(time.Millisecond, 100*time.Millisecond)
-	// b: 50,60,60,60…（封顶 60ms）
 	b := NewItemExponentialFailureRateLimiter(50*time.Millisecond, 60*time.Millisecond)
 
 	limiter := NewMaxOfRateLimiter(a, b)
@@ -90,7 +88,7 @@ func TestMaxOfRateLimiter_When(t *testing.T) {
 	}
 }
 
-// TestMaxOfRateLimiter_EdgeCases 空组合与 nil 子项健壮性。
+// TestMaxOfRateLimiter_EdgeCases 空组合与 nil 健壮性。
 func TestMaxOfRateLimiter_EdgeCases(t *testing.T) {
 	// 空组合。
 	assert.Equal(t, time.Duration(0), NewMaxOfRateLimiter().When("x"))
@@ -144,7 +142,7 @@ func TestItemExponentialFailureRateLimiter_Concurrent(t *testing.T) {
 	}
 }
 
-// TestItemFastSlowRateLimiter_Sequence per-item 快/慢双速率限流。
+// TestItemFastSlowRateLimiter_Sequence 快/慢双速率限流。
 func TestItemFastSlowRateLimiter_Sequence(t *testing.T) {
 	limiter := NewItemFastSlowRateLimiterImpl(time.Millisecond, 10*time.Millisecond, 3)
 
@@ -159,12 +157,12 @@ func TestItemFastSlowRateLimiter_Sequence(t *testing.T) {
 		assert.Equal(t, w, limiter.When("item-a"), "fast-slow sequence at call %d", i+1)
 	}
 
-	// 不同 item 计数独立。
+	// 不同 item 独立计数。
 	assert.Equal(t, time.Millisecond, limiter.When("item-b"))
 	assert.Equal(t, time.Millisecond, limiter.When("item-b"))
 }
 
-// TestItemFastSlowRateLimiter_Forget Forget 清理计数，重回 fast 阶段。
+// TestItemFastSlowRateLimiter_Forget Forget 清理计数，重回 fast。
 func TestItemFastSlowRateLimiter_Forget(t *testing.T) {
 	limiter := NewItemFastSlowRateLimiterImpl(time.Millisecond, 10*time.Millisecond, 2)
 
@@ -185,7 +183,7 @@ func TestItemFastSlowRateLimiter_Forget(t *testing.T) {
 	forgetter.Forget("k1")
 	assert.Len(t, failures, 1)
 
-	// k1 归零回 fast；k2 不受影响。
+	// k1 归零，k2 不受影响。
 	assert.Equal(t, time.Millisecond, limiter.When("k1"))
 	assert.Equal(t, 10*time.Millisecond, limiter.When("k2"))
 
@@ -193,7 +191,7 @@ func TestItemFastSlowRateLimiter_Forget(t *testing.T) {
 	forgetter.Forget("k2")
 	assert.Empty(t, failures, "forgetting all items must leave no residual entries")
 
-	// Forget 未知 item 为安全的 no-op。
+	// Forget 未知 item 为 no-op。
 	forgetter.Forget("never-seen")
 }
 
@@ -205,13 +203,13 @@ func TestItemFastSlowRateLimiter_NonPositiveDelays(t *testing.T) {
 		assert.Equal(t, time.Duration(0), limiter.When("x"), "call %d", i+1)
 	}
 
-	// fast 非正、slow 为正。
+	// fast 非正，slow 为正。
 	mixed := NewItemFastSlowRateLimiterImpl(0, 5*time.Millisecond, 1)
 	assert.Equal(t, time.Duration(0), mixed.When("y"))
 	assert.Equal(t, 5*time.Millisecond, mixed.When("y"))
 }
 
-// TestItemFastSlowRateLimiter_NonPositiveMaxFastAttempts maxFastAttempts 非正时无 fast 阶段。
+// TestItemFastSlowRateLimiter_NonPositiveMaxFastAttempts maxFastAttempts 非正时无 fast。
 func TestItemFastSlowRateLimiter_NonPositiveMaxFastAttempts(t *testing.T) {
 	for _, attempts := range []int{0, -1} {
 		limiter := NewItemFastSlowRateLimiterImpl(time.Millisecond, 10*time.Millisecond, attempts)
@@ -248,9 +246,9 @@ func TestItemFastSlowRateLimiter_Concurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// TestWithMaxWaitRateLimiter_CapsExceededWait 超过 maxWait 被截断，内层状态照常推进。
+// TestWithMaxWaitRateLimiter_CapsExceededWait 超过 maxWait 被截断。
 func TestWithMaxWaitRateLimiter_CapsExceededWait(t *testing.T) {
-	inner := NewItemExponentialFailureRateLimiter(time.Millisecond, time.Second) // 1,2,4,8,16ms…
+	inner := NewItemExponentialFailureRateLimiter(time.Millisecond, time.Second)
 	limiter := NewWithMaxWaitRateLimiter(inner, 3*time.Millisecond)
 
 	want := []time.Duration{
@@ -265,7 +263,7 @@ func TestWithMaxWaitRateLimiter_CapsExceededWait(t *testing.T) {
 	}
 }
 
-// TestWithMaxWaitRateLimiter_ForgetDelegation Forget 委托重置 inner 退避。
+// TestWithMaxWaitRateLimiter_ForgetDelegation Forget 重置 inner 退避。
 func TestWithMaxWaitRateLimiter_ForgetDelegation(t *testing.T) {
 	inner := NewItemExponentialFailureRateLimiter(time.Millisecond, time.Second)
 	limiter := NewWithMaxWaitRateLimiter(inner, time.Second)
@@ -283,7 +281,7 @@ func TestWithMaxWaitRateLimiter_ForgetDelegation(t *testing.T) {
 	assert.Equal(t, time.Millisecond, limiter.When("x"))
 }
 
-// TestWithMaxWaitRateLimiter_ForgetWithoutInnerForgetter inner 无 Forget 时包装器 Forget 为 no-op。
+// TestWithMaxWaitRateLimiter_ForgetWithoutInnerForgetter inner 无 Forget 时为 no-op。
 func TestWithMaxWaitRateLimiter_ForgetWithoutInnerForgetter(t *testing.T) {
 	limiter := NewWithMaxWaitRateLimiter(NewNopRateLimiterImpl(), time.Second)
 
@@ -295,7 +293,7 @@ func TestWithMaxWaitRateLimiter_ForgetWithoutInnerForgetter(t *testing.T) {
 	assert.Equal(t, time.Duration(0), limiter.When("x"))
 }
 
-// TestWithMaxWaitRateLimiter_NonPositiveMaxWait maxWait 非正时 When 返回 0。
+// TestWithMaxWaitRateLimiter_NonPositiveMaxWait maxWait 非正返回 0。
 func TestWithMaxWaitRateLimiter_NonPositiveMaxWait(t *testing.T) {
 	inner := NewItemExponentialFailureRateLimiter(time.Millisecond, time.Second)
 
@@ -305,7 +303,7 @@ func TestWithMaxWaitRateLimiter_NonPositiveMaxWait(t *testing.T) {
 	}
 }
 
-// TestWithMaxWaitRateLimiter_NilInner inner 为 nil 时 When 返回 0，Forget 为 no-op。
+// TestWithMaxWaitRateLimiter_NilInner inner 为 nil 时 When 返回 0。
 func TestWithMaxWaitRateLimiter_NilInner(t *testing.T) {
 	limiter := NewWithMaxWaitRateLimiter(nil, time.Second)
 	assert.Equal(t, time.Duration(0), limiter.When("x"))
@@ -330,7 +328,7 @@ func TestItemExponentialFailureRateLimiterWithJitter_ZeroRatioMatchesPlain(t *te
 	}
 }
 
-// TestItemExponentialFailureRateLimiterWithJitter_Range jitter 落在 [d×(1-ratio), d]。
+// TestItemExponentialFailureRateLimiterWithJitter_Range jitter 落在 [d*(1-ratio), d]。
 func TestItemExponentialFailureRateLimiterWithJitter_Range(t *testing.T) {
 	base, maxDelay, ratio := 10*time.Millisecond, time.Second, 0.5
 	limiter := NewItemExponentialFailureRateLimiterWithJitter(base, maxDelay, ratio)
@@ -340,7 +338,7 @@ func TestItemExponentialFailureRateLimiterWithJitter_Range(t *testing.T) {
 	minSeen := maxDelay
 	const samples = 100
 	for i := 0; i < samples; i++ {
-		// 重置计数，采样 exp=0 层级。
+		// 重置计数采样。
 		forgetter.Forget("x")
 		d := limiter.When("x")
 		assert.GreaterOrEqual(t, d, lower, "sample %d", i)
@@ -358,7 +356,7 @@ func TestItemExponentialFailureRateLimiterWithJitter_CapBeforeJitter(t *testing.
 	limiter := NewItemExponentialFailureRateLimiterWithJitter(base, maxDelay, ratio)
 
 	lower := time.Duration(float64(base) * (1 - ratio))
-	// 确定值封顶为 10ms，jitter 后不超封顶值。
+	// 封顶后 jitter 不超 maxDelay。
 	for i := 0; i < 20; i++ {
 		d := limiter.When("big-exp")
 		assert.GreaterOrEqual(t, d, lower, "call %d", i+1)
@@ -366,7 +364,7 @@ func TestItemExponentialFailureRateLimiterWithJitter_CapBeforeJitter(t *testing.
 	}
 }
 
-// TestItemExponentialFailureRateLimiterWithJitter_RatioClampedToFullJitter ratio>1 按 full jitter 处理。
+// TestItemExponentialFailureRateLimiterWithJitter_RatioClampedToFullJitter ratio>1 按 full jitter。
 func TestItemExponentialFailureRateLimiterWithJitter_RatioClampedToFullJitter(t *testing.T) {
 	base, maxDelay := 10*time.Millisecond, time.Second
 	limiter := NewItemExponentialFailureRateLimiterWithJitter(base, maxDelay, 2.5)
@@ -376,7 +374,7 @@ func TestItemExponentialFailureRateLimiterWithJitter_RatioClampedToFullJitter(t 
 	const samples = 100
 	for i := 0; i < samples; i++ {
 		forgetter.Forget("x")
-		d := limiter.When("x") // 确定值 base=10ms，full jitter 后落在 [0, 10ms]
+		d := limiter.When("x") // full jitter 后落在 [0, base]
 		assert.GreaterOrEqual(t, d, time.Duration(0), "sample %d: clamped ratio must never go negative", i)
 		assert.LessOrEqual(t, d, base, "sample %d", i)
 		if d < minSeen {
@@ -386,7 +384,7 @@ func TestItemExponentialFailureRateLimiterWithJitter_RatioClampedToFullJitter(t 
 	assert.Less(t, minSeen, base/2, "full jitter must spread well below the deterministic value")
 }
 
-// TestItemExponentialFailureRateLimiterWithJitter_Concurrent 并发 When/Forget 安全。
+// TestItemExponentialFailureRateLimiterWithJitter_Concurrent 并发 When/Forget。
 func TestItemExponentialFailureRateLimiterWithJitter_Concurrent(t *testing.T) {
 	base, maxDelay, ratio := time.Millisecond, 10*time.Millisecond, 0.5
 	limiter := NewItemExponentialFailureRateLimiterWithJitter(base, maxDelay, ratio)
@@ -413,7 +411,7 @@ func TestItemExponentialFailureRateLimiterWithJitter_Concurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// TestApplyJitter_NaNRatio 钉住 P2-1：NaN ratio 原样返回 delay。
+// TestApplyJitter_NaNRatio NaN ratio 原样返回 delay。
 func TestApplyJitter_NaNRatio(t *testing.T) {
 	assert.Equal(t, 100*time.Millisecond, applyJitter(100*time.Millisecond, math.NaN()))
 

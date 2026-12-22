@@ -14,8 +14,7 @@ const (
 
 // Node 是链表与红黑树共用的节点结构。
 // Left/Right 在链表中表示前后节点，在红黑树中表示左右子节点；
-// Parent 用于红黑树父节点回溯；parentRef 存储所属链表地址（O(1) 归属判断）；
-// Priority 为堆排序优先级键；Color 为红黑树着色（RED/BLACK）。
+// parentRef 存储所属链表地址，用于 O(1) 归属判断。
 type Node struct {
 	Value any
 
@@ -34,7 +33,7 @@ type Node struct {
 	_ [7]uint8
 }
 
-// Reset 将节点重置为初始状态，清除所有指针和优先级，着色恢复为 RED。
+// Reset 将节点重置为零值状态。
 func (n *Node) Reset() {
 	n.Value = nil
 	n.Left = nil
@@ -48,7 +47,7 @@ func (n *Node) Reset() {
 // NewNode 创建零值节点。
 func NewNode() *Node { return &Node{} }
 
-// NodePool 基于 sync.Pool 复用 Node，降低高频入队/出队场景的 GC 压力。
+// NodePool 基于 sync.Pool 复用 Node 对象。
 type NodePool struct {
 	pool sync.Pool
 }

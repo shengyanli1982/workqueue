@@ -23,7 +23,7 @@ type bucketRateLimiterImpl struct {
 	r *rate.Limiter
 }
 
-// When 预留一个令牌并返回等待时长。
+// When 预留令牌并返回等待时长。
 func (rl *bucketRateLimiterImpl) When(any) time.Duration {
 	return rl.r.Reserve().Delay()
 }
@@ -38,8 +38,7 @@ func NewBucketRateLimiterImpl(r float64, burst int64) Limiter {
 	}
 }
 
-// itemExponentialFailureRateLimiter 按 item 追踪失败次数，
-// 退避时长 base×2^(n-1)，封顶 max。value 作为 map key 须可比较。
+// itemExponentialFailureRateLimiter per-item 指数退避限流器，退避时长 base×2^(n-1)，封顶 max。
 type itemExponentialFailureRateLimiter struct {
 	baseDelay   time.Duration
 	maxDelay    time.Duration
@@ -50,16 +49,12 @@ type itemExponentialFailureRateLimiter struct {
 }
 
 // NewItemExponentialFailureRateLimiter 创建 per-item 指数退避限流器（无 jitter）。
-// 同一 item 首次返回 base，此后逐次翻倍，超过 max 恒为 max。
-// base 或 max 非正时始终返回 0。
 func NewItemExponentialFailureRateLimiter(base, max time.Duration) Limiter {
 	return NewItemExponentialFailureRateLimiterWithJitter(base, max, 0)
 }
 
-// NewItemExponentialFailureRateLimiterWithJitter 创建带抖动的 per-item 指数退避限流器：
-// 封顶后向下扰动，均匀分布于 [delay×(1-ratio), delay]。
-// ratio <= 0 无 jitter，ratio > 1 按 1 处理；base 或 max 非正时始终返回 0。
-// 并发安全（互斥锁保护计数表）。
+// NewItemExponentialFailureRateLimiterWithJitter 创建带 jitter 的 per-item 指数退避限流器。
+// ratio 控制向下扰动幅度，<= 0 无 jitter，> 1 按 1 处理。
 func NewItemExponentialFailureRateLimiterWithJitter(base, max time.Duration, ratio float64) Limiter {
 	return &itemExponentialFailureRateLimiter{
 		baseDelay:   base,
@@ -85,7 +80,7 @@ func (rl *itemExponentialFailureRateLimiter) Forget(value any) {
 	rl.mu.Unlock()
 }
 
-// backoff 计算 base×2^exp 并按 maxDelay 封顶，循环最多 log2(max/base)+1 次。
+// backoff 计算 base×2^exp 并按 maxDelay 封顶。
 func (rl *itemExponentialFailureRateLimiter) backoff(exp int) time.Duration {
 	if rl.baseDelay <= 0 || rl.maxDelay <= 0 {
 		return 0
@@ -114,8 +109,7 @@ type maxOfRateLimiter struct {
 	limiters []Limiter
 }
 
-// NewMaxOfRateLimiter 创建组合限流器：When 返回所有子限流器等待时长的最大值。
-// 空组合或全部子项为 nil 时始终返回 0；nil 子项被跳过。
+// NewMaxOfRateLimiter 创建组合限流器，When 取各子限流器的最大值。nil 子项被跳过。
 func NewMaxOfRateLimiter(limiters ...Limiter) Limiter {
 	filtered := make([]Limiter, 0, len(limiters))
 	for _, l := range limiters {
@@ -157,10 +151,8 @@ type itemFastSlowRateLimiter struct {
 	failures map[any]int
 }
 
-// NewItemFastSlowRateLimiterImpl 创建 per-item 快/慢双速率限流器：
-// 前 maxFastAttempts 次返回 fastDelay，之后恒返回 slowDelay。
-// delay 非正时对应阶段返回 0；maxFastAttempts 非正时恒返回 slowDelay。
-// 实现 LimiterForgetter，Forget 重置计数。并发安全。
+// NewItemFastSlowRateLimiterImpl 创建 per-item 快/慢双速率限流器。
+// delay 非正时对应返回 0，maxFastAttempts 非正时恒返回 slowDelay。
 func NewItemFastSlowRateLimiterImpl(fastDelay, slowDelay time.Duration, maxFastAttempts int) Limiter {
 	if fastDelay < 0 {
 		fastDelay = 0
@@ -202,9 +194,8 @@ type maxWaitRateLimiter struct {
 	maxWait time.Duration
 }
 
-// NewWithMaxWaitRateLimiter 创建封顶包装限流器：When 超过 maxWait 时封顶。
-// maxWait 非正时恒无等待；inner 为 nil 时 When 恒返回 0。
-// 返回实例始终实现 LimiterForgetter：inner 实现时委托，否则 no-op。
+// NewWithMaxWaitRateLimiter 创建封顶包装限流器。
+// maxWait 非正时恒无等待，inner 为 nil 时 When 恒返回 0。
 func NewWithMaxWaitRateLimiter(limiter Limiter, maxWait time.Duration) Limiter {
 	if maxWait < 0 {
 		maxWait = 0

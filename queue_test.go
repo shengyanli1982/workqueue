@@ -481,12 +481,11 @@ func TestQueueImpl_DuplicateDone(t *testing.T) {
 	q.Done(v)
 	q.Done(v)
 
-	// 非幂等 Done 为 best-effort 完成信号：无簿记校验，调用即触发回调，
-	// 重复 Done 重复计数（与幂等模式的“恰好一次”语义区分）。
+	// 非幂等 Done 为 best-effort 信号：调用即触发回调，重复 Done 重复计数。
 	assert.Equal(t, 3, len(callback.dones), "non-idempotent Done is best-effort: every call triggers OnDone")
 }
 
-// TestQueueImpl_NonIdempotent_Done_TriggersOnDone 验证非幂等 Done 触发 OnDone 恰好一次。
+// 验证非幂等模式下 Done 触发 OnDone 恰好一次。
 func TestQueueImpl_NonIdempotent_Done_TriggersOnDone(t *testing.T) {
 	callback := &testQueueCallback{}
 	config := NewQueueConfig().WithCallback(callback)
@@ -503,7 +502,7 @@ func TestQueueImpl_NonIdempotent_Done_TriggersOnDone(t *testing.T) {
 	assert.Equal(t, []any{"test1"}, callback.dones, "non-idempotent Done must trigger OnDone exactly once")
 }
 
-// TestQueueImpl_NonIdempotent_Done_AfterShutdown_NoCallback 关闭后 Done 不触发 OnDone。
+// 验证关闭后 Done 不触发 OnDone。
 func TestQueueImpl_NonIdempotent_Done_AfterShutdown_NoCallback(t *testing.T) {
 	callback := &testQueueCallback{}
 	config := NewQueueConfig().WithCallback(callback)
@@ -577,14 +576,7 @@ func TestQueueImpl_RangeEarlyExit(t *testing.T) {
 	assert.Equal(t, 10, q.Len(), "Queue length should remain unchanged")
 }
 
-// TestQueueImpl_Idempotent_PutWhileProcessing 验证 G2 挂起 Put 语义：
-// 元素被 Get 走但尚未 Done（处理中）时，再次 Put 同值必须：
-//  1. 返回 nil（接受入队请求，而非 ErrElementAlreadyExist）；
-//  2. 不立即进入 list（仅挂起标记，元素仍在处理中）；
-//  3. Done 时真正重新入队。
-//
-// 该语义是 D1/D2 的结构性修复基础：包装队列（reaper/Retry）的
-// “先 Put 后 Done” 顺序在新语义下自动正确。
+// 验证幂等模式下挂起 Put 语义：元素处理中再次 Put 同值返回 nil（接受但不立即入队），Done 时才真正重入队。
 func TestQueueImpl_Idempotent_PutWhileProcessing(t *testing.T) {
 	config := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(config)
@@ -597,7 +589,7 @@ func TestQueueImpl_Idempotent_PutWhileProcessing(t *testing.T) {
 	assert.Equal(t, "job", value)
 	assert.Equal(t, 0, q.Len())
 
-	// 处理中再次 Put：接受（挂起标记），尚不入队。
+	// 处理中再次 Put：接受挂起标记，尚不入队。
 	assert.NoError(t, q.Put("job"), "Put while processing must be accepted")
 	assert.Equal(t, 0, q.Len(), "pending element must not enter list before Done")
 
@@ -616,8 +608,7 @@ func TestQueueImpl_Idempotent_PutWhileProcessing(t *testing.T) {
 	assert.Equal(t, 1, q.Len())
 }
 
-// TestQueueImpl_Idempotent_PendingPut_CallbackCounts 验证挂起 Put 触发 OnPut，
-// Done 重入队触发 OnDone 但不额外触发 OnPut。
+// 验证挂起 Put 触发 OnPut，Done 重入队触发 OnDone 但不额外触发 OnPut。
 func TestQueueImpl_Idempotent_PendingPut_CallbackCounts(t *testing.T) {
 	callback := &testQueueCallback{}
 	config := NewQueueConfig().WithCallback(callback).WithValueIdempotent()
@@ -629,9 +620,9 @@ func TestQueueImpl_Idempotent_PendingPut_CallbackCounts(t *testing.T) {
 	value, err := q.Get() // OnGet ×1
 	assert.NoError(t, err)
 
-	assert.NoError(t, q.Put(value)) // 挂起 Put → OnPut ×1（共 2 次）
+	assert.NoError(t, q.Put(value)) // 挂起 Put，OnPut ×2
 
-	q.Done(value) // 重入队 → OnDone ×1，且不额外触发 OnPut
+	q.Done(value) // 重入队，OnDone ×1
 
 	assert.Equal(t, []any{"job", "job"}, callback.puts, "pending Put triggers OnPut, requeue must not")
 	assert.Equal(t, []any{"job"}, callback.gets)
@@ -640,14 +631,14 @@ func TestQueueImpl_Idempotent_PendingPut_CallbackCounts(t *testing.T) {
 	value, err = q.Get() // OnGet ×2
 	assert.NoError(t, err)
 
-	q.Done(value) // 生命周期结束 → OnDone ×2
+	q.Done(value) // 生命周期结束，OnDone ×2
 
 	assert.Equal(t, []any{"job", "job"}, callback.puts)
 	assert.Equal(t, []any{"job", "job"}, callback.gets)
 	assert.Equal(t, []any{"job", "job"}, callback.dones)
 }
 
-// TestQueueImpl_Idempotent_DoneOnQueuedElementIsNoOp 验证 R3：Done 对在队元素为 no-op，去重保持。
+// 验证 Done 对在队元素为 no-op，去重保持。
 func TestQueueImpl_Idempotent_DoneOnQueuedElementIsNoOp(t *testing.T) {
 	config := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(config)
@@ -666,7 +657,7 @@ func TestQueueImpl_Idempotent_DoneOnQueuedElementIsNoOp(t *testing.T) {
 	assert.Equal(t, "job", value)
 }
 
-// TestQueueImpl_Idempotent_PendingPutOnce 验证挂起标记幂等：多次 Put 只重入队一份。
+// 验证挂起标记幂等：多次 Put 只重入队一份。
 func TestQueueImpl_Idempotent_PendingPutOnce(t *testing.T) {
 	config := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(config)
@@ -685,7 +676,7 @@ func TestQueueImpl_Idempotent_PendingPutOnce(t *testing.T) {
 	assert.Equal(t, 1, q.Len(), "pending marker must collapse to a single requeue")
 }
 
-// TestQueueImpl_Idempotent_DoneAfterShutdown Shutdown 后 Done 不得重入队，不 panic。
+// 验证 Shutdown 后 Done 不重入队、不 panic。
 func TestQueueImpl_Idempotent_DoneAfterShutdown(t *testing.T) {
 	config := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(config)
@@ -700,13 +691,13 @@ func TestQueueImpl_Idempotent_DoneAfterShutdown(t *testing.T) {
 
 	q.Shutdown()
 
-	q.Done(value) // 不得 panic，不得重入队。
+	q.Done(value) // 不 panic，不重入队。
 
 	assert.Equal(t, 0, q.Len(), "no requeue after shutdown")
 	assert.True(t, q.IsClosed())
 }
 
-// TestQueueImpl_Idempotent_ProcessingInvariant 逐阶段验证双集合不变式。
+// 逐阶段验证幂等模式双集合（state/processing）不变式。
 func TestQueueImpl_Idempotent_ProcessingInvariant(t *testing.T) {
 	config := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(config)
@@ -745,7 +736,7 @@ func TestQueueImpl_Idempotent_ProcessingInvariant(t *testing.T) {
 	assert.Equal(t, 0, q.Len())
 }
 
-// TestQueueImpl_Idempotent_ShutdownClearsProcessing Shutdown 一并清理 processing，无残留。
+// 验证 Shutdown 一并清理 processing，无残留。
 func TestQueueImpl_Idempotent_ShutdownClearsProcessing(t *testing.T) {
 	config := NewQueueConfig().WithValueIdempotent()
 	q := NewQueue(config)
@@ -763,8 +754,7 @@ func TestQueueImpl_Idempotent_ShutdownClearsProcessing(t *testing.T) {
 	assert.Equal(t, 0, impl.state.Len(), "state must be cleaned on shutdown")
 }
 
-// TestQueueImpl_InFlight 验证 G5：幂等模式下 InFlight 暴露“已 Get 未 Done”的
-// 处理中元素快照，且随 Get/Done 实时增减。
+// 验证幂等模式下 InFlight 返回“已 Get 未 Done”元素快照，随 Get/Done 实时增减。
 func TestQueueImpl_InFlight(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 	defer q.Shutdown()
@@ -794,7 +784,7 @@ func TestQueueImpl_InFlight(t *testing.T) {
 	assert.Empty(t, iq.InFlight())
 }
 
-// TestQueueImpl_InFlight_NonIdempotentReturnsNil 非幂等模式 InFlight 恒返回 nil。
+// 非幂等模式 InFlight 恒返回 nil。
 func TestQueueImpl_InFlight_NonIdempotentReturnsNil(t *testing.T) {
 	q := NewQueue(nil)
 	defer q.Shutdown()
@@ -809,7 +799,7 @@ func TestQueueImpl_InFlight_NonIdempotentReturnsNil(t *testing.T) {
 	assert.Nil(t, iq.InFlight(), "non-idempotent queue has no per-value in-flight tracking")
 }
 
-// TestQueueImpl_InFlight_CopyMutation 快照为副本，篡改不影响内部状态。
+// InFlight 快照为副本，修改不影响内部状态。
 func TestQueueImpl_InFlight_CopyMutation(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 	defer q.Shutdown()
@@ -825,7 +815,7 @@ func TestQueueImpl_InFlight_CopyMutation(t *testing.T) {
 	assert.Equal(t, []any{"task"}, iq.InFlight(), "mutating the snapshot must not affect internal state")
 }
 
-// TestQueueImpl_InFlight_SnapshotDetached 快照脱锁，并发操作不被阻塞。
+// InFlight 快照读取不持锁，不阻塞并发操作。
 func TestQueueImpl_InFlight_SnapshotDetached(t *testing.T) {
 	q := NewQueue(NewQueueConfig().WithValueIdempotent())
 	defer q.Shutdown()

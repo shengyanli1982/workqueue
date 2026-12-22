@@ -14,11 +14,8 @@ const (
 	kindAny                   // 通用路径：混合类型退化后的终态
 )
 
-// Set 是基于 map 的类型特化集合。首次写入时探测元素类型，string/int/int64/uint64
-// 走专用标量 map，其他类型落入通用 map[any]struct{}。
-//
-// 退化规则（不可逆）：写入异型元素时整体迁移到 map[any]，不同静态类型即使值相同也不合并。
-// 异型读/删除是空操作，不触发退化。存储惰性创建，首写时按类型建表。
+// Set 是类型特化集合，首次写入时按元素类型选择专用 map（string/int/int64/uint64），
+// 混入异型元素时不可逆退化为通用 map[any]struct{}。
 type Set struct {
 	kind    setKind
 	initCap int
@@ -360,7 +357,7 @@ func (s *Set) Cleanup() {
 	s.mAny = nil
 }
 
-// insertFirst 处理空集合首次写入：探测类型并创建对应 map。
+// insertFirst 处理首次写入：按元素类型创建专用 map。
 //
 //go:noinline
 func (s *Set) insertFirst(item any) {
@@ -388,7 +385,7 @@ func (s *Set) insertFirst(item any) {
 	}
 }
 
-// demoteToAny 将特化集合整体迁移到 map[any]（不可逆），释放专用 map。
+// demoteToAny 将特化集合不可逆退化为通用 map[any]struct{}。
 //
 //go:noinline
 func (s *Set) demoteToAny() {

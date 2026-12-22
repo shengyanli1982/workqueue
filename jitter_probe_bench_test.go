@@ -1,8 +1,7 @@
 package workqueue
 
-// jitter_probe_bench_test.go P2-7 jitter 全局 rand 锁争用测量探针。
+// jitter_probe_bench_test.go jitter 全局 rand 锁争用测量探针。
 // 分离 limiter mu / applyJitter rand.Float64 / 纯计算三层成本。
-// 口径对齐 parallel_bench_test.go；key 采用有界预生成 keyspace（4096 个）。
 
 import (
 	"strconv"
@@ -10,7 +9,7 @@ import (
 	"time"
 )
 
-// jitterProbeKeyspace 有界 key 集，failures map 至多 4096 条。
+// jitterProbeKeyspace 有界 key 集，至多 4096 条。
 var jitterProbeKeyspace = func() []string {
 	keys := make([]string, 4096)
 	for i := range keys {

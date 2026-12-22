@@ -4,8 +4,7 @@ package workqueue
 // profile，写入 pprof_output/。
 //
 // 要点：采集仅在本文件 _Pprof bench 内开启，退出时恢复；ns/op 仅确认窗口有效，
-// 禁止与 plain bench 定量对比；精确归因请单独进程运行目标 bench；
-// 禁止与 -cpuprofile flag 同用。workload 复用 parallel_bench_test.go 助手函数。
+// 禁止与 plain bench 定量对比。workload 复用 parallel_bench_test.go 助手函数。
 
 import (
 	"fmt"

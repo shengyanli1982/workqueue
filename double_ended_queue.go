@@ -16,10 +16,8 @@ type doubleEndedQueueImpl struct {
 	list *lst.List
 }
 
-// NewDoubleEndedQueue 创建双端队列。复用 newQueue 与基础 queueImpl，
-// 容器采用 wrapInternalList，并保留同一链表的类型化引用供双端操作。
-// 节点复用由 queueImpl 内嵌 freelist 承担（主队列与双端路径共用）。
-// 幂等模式完全支持（PutFront/GetBack 与 Put/Get 共享同一套簿记）。
+// NewDoubleEndedQueue 创建双端队列，支持队首插入与队尾弹出。
+// 幂等簿记、节点复用等能力与基础队列共享。
 func NewDoubleEndedQueue(config *QueueConfig) DoubleEndedQueue {
 	l := lst.New()
 
@@ -34,12 +32,9 @@ func NewDeque(config *QueueConfig) Deque {
 	return NewDoubleEndedQueue(config)
 }
 
-// PutFront 将元素插入队首。逐行镜像 queueImpl.Put 的幂等/非幂等双路径与锁纪律，
-// 唯一差异是入队方向为队首（list.PushFront）。锁内复查 closed/draining 防止
-// 关停与 drain 放行窗口丢失（与 isDrained 同锁串行化，镜像 queueImpl.Put）；
-// 入队后唤醒阻塞消费者，出锁后触发 OnPut 回调。取节点在锁内完成
-// （freelist 由 q.lock 保护，镜像 queueImpl.Put），拒绝路径零节点操作。
-// 幂等模式下元素处于处理中时，PutFront 仅打挂起标记，Done 重入队统一
+// PutFront 将元素插入队首。锁纪律与幂等/非幂等双路径同 queueImpl.Put，
+// 差异仅在入队方向（PushFront）。
+// 幂等模式下元素正处于处理中时，PutFront 仅打挂起标记，Done 重入队统一
 // 追加至队尾（前插语义在该路径退化）。
 func (q *doubleEndedQueueImpl) PutFront(value any) error {
 
@@ -58,13 +53,10 @@ func (q *doubleEndedQueueImpl) PutFront(value any) error {
 	}
 
 	if q.config.idempotent {
-		// putMark 单原语完成旧"processing.Contains 判定 + state.TryAdd
-		// 打标/判重"的组合簿记（默认路径合并为一次 map 读改写），
-		// 与 queueImpl.Put 同款合并原语调用。
+		// putMark 原子完成状态打标与判重，与 queueImpl.Put 同款调用。
 		switch q.idem.putMark(value) {
 		case idemPending:
-			// 元素处理中：已打挂起标记，真实重入队推迟到 Done 时完成。
-			// 挂起标记不产生立即可消费项，不唤醒等待者。
+			// 元素处理中，真实重入队推迟到 Done 时完成，不唤醒等待者。
 			q.lock.Unlock()
 		case idemDuplicate:
 			q.lock.Unlock()
@@ -88,11 +80,8 @@ func (q *doubleEndedQueueImpl) PutFront(value any) error {
 	return nil
 }
 
-// GetBack 非阻塞弹出队尾元素。逐行镜像 queueImpl.Get 与 popLocked 的簿记
-// （幂等：idem.popTransfer 搬运在队→处理中；非幂等：drainTracking 时 inFlight 计数），
-// 唯一差异是弹出方向为队尾（list.PopBack）。队列空返回 ErrQueueIsEmpty，
-// 关停返回 ErrQueueIsClosed；锁内归还节点（putNodeLocked，镜像 queueImpl.Get），
-// 出锁后触发 OnGet 回调。
+// GetBack 非阻塞弹出队尾元素。簿记逻辑同 queueImpl.Get，
+// 差异仅在弹出方向（PopBack）。
 func (q *doubleEndedQueueImpl) GetBack() (any, error) {
 
 	if q.IsClosed() {
@@ -110,9 +99,7 @@ func (q *doubleEndedQueueImpl) GetBack() (any, error) {
 	value := back.Value
 
 	if q.config.idempotent {
-		// popTransfer 单原语完成旧"state.TryRemove + processing.TryAdd"
-		// 组合搬运（默认路径合并为一次 map 读改写），
-		// 与 queueImpl.popLocked 同款合并原语调用。
+		// popTransfer 原子完成状态搬运（在队→处理中），与 queueImpl.popLocked 同款调用。
 		q.idem.popTransfer(value)
 	} else if q.trackInFlight {
 		q.inFlight.Add(1)

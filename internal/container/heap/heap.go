@@ -4,8 +4,7 @@ import (
 	lst "github.com/shengyanli1982/workqueue/v2/internal/container/list"
 )
 
-// RBTree 是按 Priority 排序的红黑树，用作优先级堆的底层数据结构。
-// head/tail 分别指向最小/最大优先级节点，支持 O(log n) 插入删除、O(1) 极值访问。
+// RBTree 是按 Priority 排序的红黑树，head/tail 分别缓存最小/最大优先级节点。
 type RBTree struct {
 	count int64
 	root  *lst.Node
@@ -16,7 +15,7 @@ type RBTree struct {
 // New 创建空的红黑树。
 func New() *RBTree { return &RBTree{} }
 
-// leftRotate 对节点执行左旋，用于红黑树插入和删除后的平衡修复。
+// leftRotate 对节点执行左旋，维护红黑树平衡。
 func leftRotate(tree *RBTree, node *lst.Node) {
 	if node == nil || node.Right == nil {
 		return
@@ -46,7 +45,7 @@ func leftRotate(tree *RBTree, node *lst.Node) {
 	node.Parent = rightChild
 }
 
-// rightRotate 对节点执行右旋，用于红黑树插入和删除后的平衡修复。
+// rightRotate 对节点执行右旋，维护红黑树平衡。
 func rightRotate(tree *RBTree, node *lst.Node) {
 	if node == nil || node.Left == nil {
 		return
@@ -70,7 +69,7 @@ func rightRotate(tree *RBTree, node *lst.Node) {
 	node.Parent = leftChild
 }
 
-// insertFixUp 在 BST 插入后修复红黑树性质：通过叔叔节点着色和旋转逐层向上修复，确保根节点为黑色。
+// insertFixUp 修复插入后的红黑树性质，逐层向上回溯至根节点为黑色。
 func insertFixUp(tree *RBTree, node *lst.Node) {
 	for node.Parent != nil && node.Parent.Color == lst.RED {
 		if node.Parent == node.Parent.Parent.Left {
@@ -407,7 +406,7 @@ func (tree *RBTree) predecessor(node *lst.Node) *lst.Node {
 	return parent
 }
 
-// popMin 弹出并返回最小优先级节点（head），O(1) 访问 + 删除修复维持红黑性质。
+// popMin 弹出并返回最小优先级节点。
 func (tree *RBTree) popMin() *lst.Node {
 	node := tree.head
 	if node == nil {
@@ -494,7 +493,7 @@ func (tree *RBTree) Slice() []any {
 	return nodes
 }
 
-// Cleanup 清空红黑树，重置为空状态。
+// Cleanup 清空树并重置状态。
 func (tree *RBTree) Cleanup() {
 	tree.root = nil
 	tree.head = nil

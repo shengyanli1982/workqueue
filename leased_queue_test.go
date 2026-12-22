@@ -105,7 +105,7 @@ type nackRecord struct {
 	reason error
 }
 
-// recordingLeasedQueueCallback 记录全部回调事件，用于验证 OnNack 及内嵌路径基础事件。
+// recordingLeasedQueueCallback 记录全部回调事件。
 type recordingLeasedQueueCallback struct {
 	mu    sync.Mutex
 	puts  []any
@@ -147,7 +147,7 @@ func (c *recordingLeasedQueueCallback) snapshot() (puts []any, gets []any, dones
 		append([]nackRecord(nil), c.nacks...)
 }
 
-// TestLeasedQueue_Nack_OnNackCallback 验证 Nack 的 reason 真实传递到 OnNack 回调（D4a）。
+// TestLeasedQueue_Nack_OnNackCallback 验证 Nack 的 reason 传递到 OnNack 回调。
 func TestLeasedQueue_Nack_OnNackCallback(t *testing.T) {
 	cb := &recordingLeasedQueueCallback{}
 	config := NewLeasedQueueConfig().
@@ -169,14 +169,14 @@ func TestLeasedQueue_Nack_OnNackCallback(t *testing.T) {
 		assert.Equal(t, "job-nack", nacks[0].value)
 		assert.Same(t, nackReason, nacks[0].reason, "OnNack must receive the exact reason error")
 	}
-	// 基础回调经内嵌路径正常：初始 Put + Nack 重入队 = 2 次 OnPut。
+	// 初始 Put + Nack 重入队 = 2 次 OnPut。
 	assert.Equal(t, []any{"job-nack", "job-nack"}, puts)
 	assert.Equal(t, []any{"job-nack"}, gets)
-	// 非幂等模式 Done 为 best-effort 完成信号：Nack 内部先 Put 重入队再 Done 释放租约。
+	// Nack 内部先 Put 重入队再 Done 释放租约。
 	assert.Equal(t, []any{"job-nack"}, dones)
 }
 
-// TestLeasedQueue_Callback_BaseEventsViaEmbeddedPath 验证 Ack 路径基础事件正常且不误触发 OnNack。
+// TestLeasedQueue_Callback_BaseEventsViaEmbeddedPath 验证 Ack 路径不误触发 OnNack。
 func TestLeasedQueue_Callback_BaseEventsViaEmbeddedPath(t *testing.T) {
 	cb := &recordingLeasedQueueCallback{}
 	config := NewLeasedQueueConfig().
@@ -199,7 +199,7 @@ func TestLeasedQueue_Callback_BaseEventsViaEmbeddedPath(t *testing.T) {
 	assert.Empty(t, nacks, "Ack must not trigger OnNack")
 }
 
-// TestLeasedQueue_Nack_NopCallbackDefault 验证未配置回调时 Nack 正常且不 panic。
+// TestLeasedQueue_Nack_NopCallbackDefault 未配置回调时 Nack 正常。
 func TestLeasedQueue_Nack_NopCallbackDefault(t *testing.T) {
 	q := NewLeasedQueue(nil)
 	defer q.Shutdown()
@@ -214,8 +214,7 @@ func TestLeasedQueue_Nack_NopCallbackDefault(t *testing.T) {
 	assert.Equal(t, "job-nop", requeued)
 }
 
-// TestLeasedQueue_Idempotent_RequeueAfterLeaseExpiry 复现 D1 [P0] 租约过期路径：
-// 幂等模式下租约过期后元素应重新入队可再次 Get。
+// TestLeasedQueue_Idempotent_RequeueAfterLeaseExpiry 幂等模式下租约过期后元素重新入队。
 func TestLeasedQueue_Idempotent_RequeueAfterLeaseExpiry(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(20 * time.Millisecond).
@@ -235,8 +234,7 @@ func TestLeasedQueue_Idempotent_RequeueAfterLeaseExpiry(t *testing.T) {
 	assert.Equal(t, "lease-expire", requeued)
 }
 
-// TestLeasedQueue_Idempotent_NackRequeue 复现 D1 [P0] 主动 Nack 路径：
-// 幂等模式下 Nack 应返回 nil，元素重新入队可再次 Get。
+// TestLeasedQueue_Idempotent_NackRequeue 幂等模式下 Nack 后元素重新入队。
 func TestLeasedQueue_Idempotent_NackRequeue(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(100 * time.Millisecond).
@@ -258,7 +256,7 @@ func TestLeasedQueue_Idempotent_NackRequeue(t *testing.T) {
 	assert.Equal(t, "lease-nack", requeued)
 }
 
-// TestLeasedQueue_Idempotent_Ack_NoRequeue 验证幂等模式下 Ack 后元素不再重入队。
+// TestLeasedQueue_Idempotent_Ack_NoRequeue 幂等模式下 Ack 后元素不重入队。
 func TestLeasedQueue_Idempotent_Ack_NoRequeue(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(20 * time.Millisecond).
@@ -275,7 +273,7 @@ func TestLeasedQueue_Idempotent_Ack_NoRequeue(t *testing.T) {
 
 	assert.NoError(t, q.Ack(leaseID))
 
-	// 跨过 reaper 扫描窗口，确认无误重入队。
+	// 跨过 reaper 扫描窗口，确认不重入队。
 	time.Sleep(40 * time.Millisecond)
 	_, err = q.Get()
 	assert.ErrorIs(t, err, ErrQueueIsEmpty, "Ack must not requeue the element")
@@ -299,7 +297,7 @@ func waitQueueGet(t *testing.T, q Queue, timeout time.Duration) (any, error) {
 	return nil, ErrQueueIsEmpty
 }
 
-// TestLeasedQueue_LeaseInfos 验证 G5：LeaseInfos 暴露在租租约的只读快照。
+// TestLeasedQueue_LeaseInfos 验证 LeaseInfos 返回在租租约的只读快照。
 func TestLeasedQueue_LeaseInfos(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
@@ -343,7 +341,7 @@ func TestLeasedQueue_LeaseInfos(t *testing.T) {
 	assert.Equal(t, leaseB, infos[0].LeaseID)
 }
 
-// TestLeasedQueue_LeaseInfos_Empty 验证无在租租约时返回空非 nil 切片。
+// TestLeasedQueue_LeaseInfos_Empty 无在租租约时返回空非 nil 切片。
 func TestLeasedQueue_LeaseInfos_Empty(t *testing.T) {
 	config := NewLeasedQueueConfig().WithScanInterval(time.Hour)
 	q := NewLeasedQueue(config)
@@ -354,7 +352,7 @@ func TestLeasedQueue_LeaseInfos_Empty(t *testing.T) {
 	assert.Empty(t, infos)
 }
 
-// TestLeasedQueue_LeaseInfos_CopyMutation 验证快照为副本，篡改不影响内部状态。
+// TestLeasedQueue_LeaseInfos_CopyMutation 快照为副本，篡改不影响内部状态。
 func TestLeasedQueue_LeaseInfos_CopyMutation(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
@@ -379,7 +377,7 @@ func TestLeasedQueue_LeaseInfos_CopyMutation(t *testing.T) {
 	assert.False(t, fresh[0].Deadline.IsZero())
 }
 
-// TestLeasedQueue_LeaseInfos_SnapshotDetached 验证快照脱锁，并发操作不被阻塞。
+// TestLeasedQueue_LeaseInfos_SnapshotDetached 快照脱锁，并发操作不被阻塞。
 func TestLeasedQueue_LeaseInfos_SnapshotDetached(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
@@ -425,12 +423,11 @@ func TestLeasedQueue_LeaseInfos_SnapshotDetached(t *testing.T) {
 	<-trafficDone
 }
 
-// TestLeasedQueue_Reaper_AckRace_NoResurrectNoStolenDone 复现 P1 #2 竞态链：
-// reaper 陈旧快照不得复活已 Ack 的元素或窃取在途计数。手动驱动交错，不依赖时序。
+// TestLeasedQueue_Reaper_AckRace_NoResurrectNoStolenDone 验证 reaper 陈旧快照不复活已 Ack 元素、不窃取在途计数。
 func TestLeasedQueue_Reaper_AckRace_NoResurrectNoStolenDone(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
-		WithScanInterval(time.Hour) // 关闭后台 reaper 干扰，由测试手动驱动交错
+		WithScanInterval(time.Hour) // 手动驱动交错
 	config.WithDrainTracking()
 	q := NewLeasedQueue(config).(*leasedQueueImpl)
 	defer q.Shutdown()
@@ -439,21 +436,21 @@ func TestLeasedQueue_Reaper_AckRace_NoResurrectNoStolenDone(t *testing.T) {
 	_, lease1, err := q.GetWithLease(time.Minute)
 	assert.NoError(t, err)
 
-	// reaper 持锁快照（假“未来时间”使租约立即判定过期），随后释放锁。
+	// reaper 持锁快照，随后释放锁。
 	expired := q.collectExpired(time.Now().Add(2*time.Minute), nil)
 	assert.Len(t, expired, 1)
 
-	// 快照窗口内消费者 Ack 抢先完整执行：removeLease+Done，返回 nil 即承诺终态。
+	// 快照窗口内 Ack 抢先完成。
 	assert.NoError(t, q.Ack(lease1))
 
-	// 另一元素在租：其在途计数是“误调 Done”的可观测受害者。
+	// 另一元素在租，用于检测在途计数是否被窃取。
 	assert.NoError(t, q.Put("v2"))
 	_, lease2, err := q.GetWithLease(time.Minute)
 	assert.NoError(t, err)
 	inner := q.Queue.(*queueImpl)
 	assert.Equal(t, int64(1), inner.inFlight.Load())
 
-	// reaper 处理陈旧快照。
+	// 处理陈旧快照。
 	q.requeueCollected(expired)
 
 	assert.Equal(t, 0, q.Len(), "acked value must not be resurrected by a stale reaper snapshot")
@@ -463,8 +460,7 @@ func TestLeasedQueue_Reaper_AckRace_NoResurrectNoStolenDone(t *testing.T) {
 	assert.Equal(t, lease2, infos[0].LeaseID)
 }
 
-// TestLeasedQueue_Reaper_StaleSnapshotAfterNack_NoDuplicate 复现陈旧快照与 Nack 交错：
-// reaper 不得对已 Nack 归还的元素二次 Put 产生重复。
+// TestLeasedQueue_Reaper_StaleSnapshotAfterNack_NoDuplicate 验证陈旧快照与 Nack 交错时不产生重复。
 func TestLeasedQueue_Reaper_StaleSnapshotAfterNack_NoDuplicate(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
@@ -479,7 +475,7 @@ func TestLeasedQueue_Reaper_StaleSnapshotAfterNack_NoDuplicate(t *testing.T) {
 	expired := q.collectExpired(time.Now().Add(2*time.Minute), nil)
 	assert.Len(t, expired, 1)
 
-	// 快照窗口内 Nack 完整执行。
+	// 快照窗口内 Nack 完成。
 	assert.NoError(t, q.Nack(lease1, errors.New("retry")))
 	assert.Equal(t, 1, q.Len())
 
@@ -490,12 +486,11 @@ func TestLeasedQueue_Reaper_StaleSnapshotAfterNack_NoDuplicate(t *testing.T) {
 	assert.Empty(t, q.LeaseInfos())
 }
 
-// TestLeasedQueue_Reaper_ExtendLeaseRace_NoStaleRequeue 复现陈旧快照与 ExtendLease 交错：
-// reaper 不得用陈旧快照重入队已续期的租约。手动驱动交错，不依赖时序。
+// TestLeasedQueue_Reaper_ExtendLeaseRace_NoStaleRequeue 验证陈旧快照不重入队已续期的租约。
 func TestLeasedQueue_Reaper_ExtendLeaseRace_NoStaleRequeue(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
-		WithScanInterval(time.Hour) // 关闭后台 reaper 干扰，由测试手动驱动交错
+		WithScanInterval(time.Hour) // 手动驱动交错
 	q := NewLeasedQueue(config).(*leasedQueueImpl)
 	defer q.Shutdown()
 
@@ -503,15 +498,15 @@ func TestLeasedQueue_Reaper_ExtendLeaseRace_NoStaleRequeue(t *testing.T) {
 	_, lease1, err := q.GetWithLease(time.Minute)
 	assert.NoError(t, err)
 
-	// reaper 持锁快照（假“未来时间”使租约立即判定过期），随后释放锁。
+	// reaper 持锁快照，随后释放锁。
 	expired := q.collectExpired(time.Now().Add(2*time.Minute), nil)
 	assert.Len(t, expired, 1)
 
-	// 快照窗口内消费者 ExtendLease 续期：新 deadline 落在未来，租约不再应被视为过期。
+	// 快照窗口内 ExtendLease 续期。
 	assert.NoError(t, q.ExtendLease(lease1, time.Hour))
 	extended := q.LeaseInfos()[0].Deadline
 
-	// reaper 恢复执行，处理陈旧快照。
+	// 处理陈旧快照。
 	q.requeueCollected(expired)
 
 	assert.Equal(t, 0, q.Len(), "an extended lease must not be requeued by a stale reaper snapshot")
@@ -523,8 +518,7 @@ func TestLeasedQueue_Reaper_ExtendLeaseRace_NoStaleRequeue(t *testing.T) {
 	}
 }
 
-// nackWindowReaperCallback 在 OnPut 内触发 reaper 处理陈旧快照，模拟 Nack 窗口交错。
-// fired 保证钩子只触发一次，避免递归。
+// nackWindowReaperCallback 在 OnPut 内触发 reaper，模拟 Nack 窗口交错。
 type nackWindowReaperCallback struct {
 	leasedQueueCallbackImpl
 	q       *leasedQueueImpl
@@ -552,13 +546,13 @@ func TestLeasedQueue_Nack_ReaperRaceInPutWindow_NoDuplicate(t *testing.T) {
 	cb.q = q
 	defer q.Shutdown()
 
-	assert.NoError(t, q.Put("v1")) // expired==nil，钩子不动作
+	assert.NoError(t, q.Put("v1")) // 钩子未装填，不动作
 	_, lease1, err := q.GetWithLease(time.Minute)
 	assert.NoError(t, err)
 
 	expired := q.collectExpired(time.Now().Add(2*time.Minute), nil)
 	assert.Len(t, expired, 1)
-	cb.expired = expired // 装填钩子：Nack 归还入队时 reaper 抢占
+	cb.expired = expired // 装填钩子
 
 	assert.NoError(t, q.Nack(lease1, errors.New("retry")))
 	assert.True(t, cb.fired, "OnPut hook must have run the stale-snapshot reaper")
@@ -568,8 +562,7 @@ func TestLeasedQueue_Nack_ReaperRaceInPutWindow_NoDuplicate(t *testing.T) {
 	assert.Empty(t, q.LeaseInfos())
 }
 
-// TestLeasedQueue_Reaper_PutFail_ReregistersLease 钉住 reaper 的“入队失败不丢元素”
-// 语义：claim 后 Put 失败（内层已关停）时，租约按原 deadline 重新登记，待下轮重试。
+// TestLeasedQueue_Reaper_PutFail_ReregistersLease 验证 reaper 入队失败时租约按原 deadline 重新登记。
 func TestLeasedQueue_Reaper_PutFail_ReregistersLease(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
@@ -585,7 +578,7 @@ func TestLeasedQueue_Reaper_PutFail_ReregistersLease(t *testing.T) {
 	expired := q.collectExpired(time.Now().Add(2*time.Minute), nil)
 	assert.Len(t, expired, 1)
 
-	// 内层队列关停，requeueCollected 的 Put 必然失败。
+	// 内层关停，Put 必然失败。
 	q.Queue.Shutdown()
 
 	q.requeueCollected(expired)
@@ -598,8 +591,7 @@ func TestLeasedQueue_Reaper_PutFail_ReregistersLease(t *testing.T) {
 	}
 }
 
-// TestLeasedQueue_Nack_PutFail_KeepsLease 钉住 Nack 的“入队失败不丢元素”语义：
-// Put 失败时返回错误且租约按原 deadline 保留，元素可经重试或 reaper 回收。
+// TestLeasedQueue_Nack_PutFail_KeepsLease 验证 Nack 入队失败时租约按原 deadline 保留。
 func TestLeasedQueue_Nack_PutFail_KeepsLease(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(time.Minute).
@@ -613,7 +605,7 @@ func TestLeasedQueue_Nack_PutFail_KeepsLease(t *testing.T) {
 
 	before := q.LeaseInfos()[0].Deadline
 
-	// 内层队列关停：Nack 的 Put 必然失败（ErrQueueIsClosed）。
+	// 内层关停，Put 必然失败。
 	q.Queue.Shutdown()
 
 	err = q.Nack(lease1, errors.New("retry"))
@@ -627,7 +619,7 @@ func TestLeasedQueue_Nack_PutFail_KeepsLease(t *testing.T) {
 	}
 }
 
-// onGetReentrantCallback 在 OnGet 内重入租约队列 API，验证外层持锁时重入不死锁。
+// onGetReentrantCallback 在 OnGet 内重入租约队列 API。
 type onGetReentrantCallback struct {
 	leasedQueueCallbackImpl
 	q      LeasedQueue
@@ -642,8 +634,7 @@ func (c *onGetReentrantCallback) OnGet(value any) {
 	c.once.Do(func() { close(c.probed) })
 }
 
-// TestLeasedQueue_GetWithLease_OnGetReentrant_NoDeadlock 复现 P1 #3：
-// OnGet 回调内重入 LeaseInfos/Ack 不得死锁。以超时保护判定挂死。
+// TestLeasedQueue_GetWithLease_OnGetReentrant_NoDeadlock 验证 OnGet 回调内重入不死锁。
 func TestLeasedQueue_GetWithLease_OnGetReentrant_NoDeadlock(t *testing.T) {
 	cb := &onGetReentrantCallback{probed: make(chan struct{})}
 	config := NewLeasedQueueConfig().
@@ -677,15 +668,14 @@ func TestLeasedQueue_GetWithLease_OnGetReentrant_NoDeadlock(t *testing.T) {
 			t.Fatal("OnGet reentrant probe did not run")
 		}
 	case <-time.After(3 * time.Second):
-		// 死锁态下调 Shutdown 会挂死测试进程。
+		// 死锁时超时失败。
 		t.Fatal("GetWithLease deadlocked: OnGet re-entered lease APIs while q.lock was held")
 	}
 
 	q.Shutdown()
 }
 
-// TestLeasedQueue_Concurrent_MixedOps_ShutdownWithDrain -race 并发回归：
-// 混合操作 + ShutdownWithDrain，断言无死锁、零丢失。
+// TestLeasedQueue_Concurrent_MixedOps_ShutdownWithDrain 并发回归测试：混合操作 + drain，无死锁、零丢失。
 func TestLeasedQueue_Concurrent_MixedOps_ShutdownWithDrain(t *testing.T) {
 	config := NewLeasedQueueConfig().
 		WithLeaseDuration(5 * time.Millisecond).
@@ -701,7 +691,7 @@ func TestLeasedQueue_Concurrent_MixedOps_ShutdownWithDrain(t *testing.T) {
 	var acked atomic.Int64
 	var workers sync.WaitGroup
 
-	// 非阻塞消费者：随机 Ack/Nack/持有过期，关停后退出。
+	// 非阻塞消费者：随机 Ack/Nack/持有过期。
 	for w := 0; w < 4; w++ {
 		workers.Add(1)
 		go func(seed int64) {
@@ -713,7 +703,7 @@ func TestLeasedQueue_Concurrent_MixedOps_ShutdownWithDrain(t *testing.T) {
 					if errors.Is(err, ErrQueueIsClosed) {
 						return
 					}
-					// 队列暂空，短暂等待后重试。
+					// 暂空等待重试。
 					time.Sleep(time.Millisecond)
 					continue
 				}
@@ -730,7 +720,7 @@ func TestLeasedQueue_Concurrent_MixedOps_ShutdownWithDrain(t *testing.T) {
 		}(int64(w))
 	}
 
-	// 阻塞消费者：覆盖 GetWithLeaseWithContext 关停退出路径。
+	// 阻塞消费者：覆盖 GetWithLeaseWithContext 路径。
 	blocking := leasedBlockingOf(t, q)
 	for w := 0; w < 2; w++ {
 		workers.Add(1)

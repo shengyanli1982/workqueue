@@ -9,8 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TestLIFOQueueImpl_LIFOOrder 钉住后进先出核心语义：
-// Put a/b/c 后 Get 顺序应为 c/b/a，与 FIFO 相反。
+// TestLIFOQueueImpl_LIFOOrder 验证后进先出核心语义。
 func TestLIFOQueueImpl_LIFOOrder(t *testing.T) {
 	q := NewLIFOQueue(nil)
 	defer q.Shutdown()
@@ -34,8 +33,7 @@ func TestLIFOQueueImpl_LIFOOrder(t *testing.T) {
 	assert.Equal(t, "a", v, "LIFO should pop the oldest value last")
 }
 
-// TestLIFOQueueImpl_ContrastWithFIFO 对照 NewQueue 的 FIFO 顺序，
-// 相同入队序列下 LIFO 与 FIFO 的出队顺序互为逆序。
+// TestLIFOQueueImpl_ContrastWithFIFO 对照 LIFO 与 FIFO 出队顺序互为逆序。
 func TestLIFOQueueImpl_ContrastWithFIFO(t *testing.T) {
 	lifo := NewLIFOQueue(nil)
 	defer lifo.Shutdown()
@@ -63,8 +61,7 @@ func TestLIFOQueueImpl_ContrastWithFIFO(t *testing.T) {
 	assert.Equal(t, []any{"a", "b", "c"}, fifoOrder, "FIFO order should match push")
 }
 
-// TestLIFOQueueImpl_Values 验证 Values 快照按底层链表头到尾（插入序）返回，
-// 副本可安全修改。
+// TestLIFOQueueImpl_Values 验证 Values 快照为插入序副本。
 func TestLIFOQueueImpl_Values(t *testing.T) {
 	q := NewLIFOQueue(nil)
 	defer q.Shutdown()
@@ -90,7 +87,7 @@ func TestLIFOQueueImpl_Get_Empty(t *testing.T) {
 	assert.Nil(t, v, "Get value should be nil")
 }
 
-// TestLIFOQueueImpl_Closed 关停后 Put/Get 均返回 ErrQueueIsClosed。
+// TestLIFOQueueImpl_Closed 关停后 Put/Get 返回 ErrQueueIsClosed。
 func TestLIFOQueueImpl_Closed(t *testing.T) {
 	q := NewLIFOQueue(nil)
 
@@ -106,8 +103,7 @@ func TestLIFOQueueImpl_Closed(t *testing.T) {
 	assert.True(t, q.IsClosed(), "Queue should report closed")
 }
 
-// TestLIFOQueueImpl_Idempotent 幂等模式下重复 Put 同值返回 ErrElementAlreadyExist，
-// Get/Done 后同值可再次入队。
+// TestLIFOQueueImpl_Idempotent 幂等模式下重复 Put 去重，Get/Done 后可再次入队。
 func TestLIFOQueueImpl_Idempotent(t *testing.T) {
 	q := NewLIFOQueue(NewQueueConfig().WithValueIdempotent())
 	defer q.Shutdown()
@@ -124,7 +120,7 @@ func TestLIFOQueueImpl_Idempotent(t *testing.T) {
 	assert.NoError(t, q.Put("dup"), "Put after Done should succeed again")
 }
 
-// TestLIFOQueueImpl_Done 验证 Done 配对调用不影响 LIFO 出队顺序。
+// TestLIFOQueueImpl_Done Done 不影响 LIFO 出队顺序。
 func TestLIFOQueueImpl_Done(t *testing.T) {
 	q := NewLIFOQueue(NewQueueConfig().WithValueIdempotent())
 	defer q.Shutdown()
@@ -145,9 +141,9 @@ func TestLIFOQueueImpl_Done(t *testing.T) {
 	assert.Equal(t, 0, q.Len())
 }
 
-// TestStackAlias 验证 NewStack/Stack 别名与 NewLIFOQueue/LIFOQueue 行为等同。
+// TestStackAlias 验证 Stack 别名与 LIFOQueue 等同。
 func TestStackAlias(t *testing.T) {
-	var s Stack = NewStack(nil)
+	s := NewStack(nil)
 	defer s.Shutdown()
 
 	assert.NoError(t, s.Put(1))
@@ -158,14 +154,12 @@ func TestStackAlias(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 3, v, "Stack alias should behave as LIFO")
 
-	// 类型别名等价：Stack 与 LIFOQueue 是同一类型。
-	var lifo LIFOQueue = s
-	assert.Equal(t, 2, lifo.Len())
+	// 类型别名等价。
+	var _ LIFOQueue = s
+	assert.Equal(t, 2, s.Len())
 }
 
-// TestLIFOQueueImpl_PutAndGet_Parallel 并发 Put/Get 竞态安全（-race 下通过）。
-// 生产者全部完成后再关停，保证 Put 不会撞上 ErrQueueIsClosed；消费者与生产者
-// 并发运行以覆盖真实竞态，关停后消费者退出。
+// TestLIFOQueueImpl_PutAndGet_Parallel 并发 Put/Get 竞态安全测试（-race）。
 func TestLIFOQueueImpl_PutAndGet_Parallel(t *testing.T) {
 	q := NewLIFOQueue(nil)
 

@@ -27,7 +27,7 @@ func (q *ratelimitingQueueImpl) Shutdown() {
 	q.DelayingQueue.Shutdown()
 }
 
-// ShutdownWithDrain 委托内层 DelayingQueue 完成优雅关停，无自身清理。
+// ShutdownWithDrain 优雅关停，委托内层 DelayingQueue 执行。
 func (q *ratelimitingQueueImpl) ShutdownWithDrain(ctx context.Context) error {
 	return q.DelayingQueue.(DrainableQueue).ShutdownWithDrain(ctx)
 }
